@@ -69,7 +69,7 @@ export function AdminMaintenancePage() {
   return (
     <AdminLayout
       title="Global Storage & Privacy Maintenance"
-      subtitle="Audit and purge customer documents older than 24 hours and orphaned disk files"
+      subtitle="Audit and purge customer documents older than 24 hours and orphaned Supabase Storage objects"
       actions={
         <div className="flex items-center gap-2">
           <button
@@ -93,7 +93,7 @@ export function AdminMaintenancePage() {
     >
       {loading && !data ? (
         <div className="flex items-center justify-center py-24 text-sm text-slate-500 gap-2">
-          <Loader2 className="h-4 w-4 animate-spin" /> Scanning server storage...
+          <Loader2 className="h-4 w-4 animate-spin" /> Scanning cloud storage...
         </div>
       ) : data ? (
         <div className="space-y-6">
@@ -129,7 +129,7 @@ export function AdminMaintenancePage() {
               </div>
             </div>
             <div className="rounded-2xl border border-rose-200 bg-white p-4">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-rose-700">Orphaned on Disk</div>
+              <div className="text-[11px] font-bold uppercase tracking-wider text-rose-700">Orphaned in Storage</div>
               <div className="mt-1 font-mono text-2xl font-extrabold text-slate-900">
                 {data.summary.orphaned_files_count}
               </div>
@@ -186,7 +186,7 @@ export function AdminMaintenancePage() {
                         <td className="px-5 py-3">
                           <div className="font-bold text-slate-900">{f.file_name}</div>
                           <div className="text-[10px] text-slate-400">
-                            {f.customer_name} • {f.exists_on_disk ? 'Stored on disk' : 'DB reference only'}
+                            {f.customer_name} • {f.exists_on_disk ? 'Stored in bucket' : 'DB reference only'}
                           </div>
                         </td>
                         <td className="px-4 py-3 text-slate-700 font-medium">{f.shop_name}</td>
@@ -215,7 +215,7 @@ export function AdminMaintenancePage() {
             <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
               <div className="flex items-center gap-2">
                 <HardDrive className="h-4 w-4 text-rose-600" />
-                <h2 className="text-sm font-extrabold text-slate-900">Orphaned Disk Files</h2>
+                <h2 className="text-sm font-extrabold text-slate-900">Orphaned Storage Objects</h2>
               </div>
               <span className="font-mono text-xs font-bold text-slate-500">
                 {data.orphaned_files.length} file{data.orphaned_files.length === 1 ? '' : 's'}

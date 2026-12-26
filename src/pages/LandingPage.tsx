@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowRight,
@@ -14,9 +15,18 @@ import {
 } from 'lucide-react';
 import { QrintLogo } from '../components/QrintLogo';
 import { useAuth } from '../lib/auth';
+import { apiRequest } from '../lib/api';
+import type { Shop } from '../types';
 
 export function LandingPage() {
-  const { user, shop } = useAuth();
+  const { user } = useAuth();
+  const [featuredShop, setFeaturedShop] = useState<Shop | null>(null);
+
+  useEffect(() => {
+    apiRequest<{ shop: Shop | null }>('/api/public/featured-shop')
+      .then((res) => setFeaturedShop(res.shop))
+      .catch(() => setFeaturedShop(null));
+  }, []);
 
   return (
     <div className="min-h-screen bg-white text-slate-900">
@@ -27,13 +37,15 @@ export function LandingPage() {
             <QrintLogo />
           </Link>
           <nav className="flex items-center gap-2 sm:gap-3">
-            <Link
-              to="/shop/campus-express"
-              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition"
-            >
-              <QrCode className="h-4 w-4" />
-              Try Demo QR View
-            </Link>
+            {featuredShop && (
+              <Link
+                to={`/shop/${featuredShop.slug}`}
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition"
+              >
+                <QrCode className="h-4 w-4" />
+                Live Shop Example
+              </Link>
+            )}
             {user ? (
               <Link
                 to={user.role === 'super_admin' ? '/admin' : '/dashboard'}
@@ -95,18 +107,20 @@ export function LandingPage() {
                   Register Your Print Shop
                   <ArrowRight className="h-4 w-4" />
                 </Link>
-                <Link
-                  to="/shop/campus-express"
-                  className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-800 hover:bg-slate-50 hover:border-slate-400 transition"
-                >
-                  <Smartphone className="h-4 w-4 text-indigo-600" />
-                  Try Customer Scan View
-                </Link>
+                {featuredShop && (
+                  <Link
+                    to={`/shop/${featuredShop.slug}`}
+                    className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-800 hover:bg-slate-50 hover:border-slate-400 transition"
+                  >
+                    <Smartphone className="h-4 w-4 text-indigo-600" />
+                    Preview Customer Scan View
+                  </Link>
+                )}
                 <Link
                   to="/login"
                   className="inline-flex items-center gap-1.5 rounded-xl px-4 py-3 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 transition"
                 >
-                  Open Owner Demo →
+                  Owner Sign In →
                 </Link>
               </div>
 

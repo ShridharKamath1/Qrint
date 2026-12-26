@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -12,52 +13,123 @@ import { Server as SocketIOServer } from 'socket.io';
 import { v4 as uuidv4 } from 'uuid';
 import { PDFDocument } from 'pdf-lib';
 import {
-  db,
-  initSchema,
-  seedDemoData,
-  UPLOADS_DIR,
+  closePool,
   ensureUniqueSlug,
-  getTodayDateString,
   getNextTokenNumber,
-  serializeUser,
-  serializeShop,
+  getTodayDateString,
+  query,
+  runSchemaMigration,
   serializeOrder,
+  serializeOrdersBatch,
+  serializeShop,
+  serializeUser,
+  withTransaction,
 } from './db.mjs';
+import {
+  deleteStorageObjects,
+  downloadFileBuffer,
+  isStorageConfigured,
+  listAllStorageObjects,
+  uploadFileBuffer,
+} from './storage.mjs';
 import { DEFAULT_RATES, calculateItemPrice, normalizeRates, parsePageRange } from './pricing.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(__dirname, '..', 'dist');
 const PORT = Number(process.env.PORT || 3001);
-const JWT_SECRET = process.env.JWT_SECRET || crypto.createHash('sha256').update('qrint-local-secret-v1').digest('hex');
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
-initSchema();
-await seedDemoData();
+// Validate required environment variables
+if (!process.env.DATABASE_URL?.trim()) {
+  console.error('FATAL: DATABASE_URL environment variable is required.');
+  process.exit(1);
+}
+
+let JWT_SECRET = process.env.JWT_SECRET?.trim() || '';
+if (IS_PRODUCTION) {
+  if (!JWT_SECRET || JWT_SECRET.length < 16) {
+    console.error('FATAL: JWT_SECRET (minimum 16 characters) is required when NODE_ENV=production.');
+    process.exit(1);
+  }
+  if (!isStorageConfigured()) {
+    console.error(
+      'FATAL: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required when NODE_ENV=production.'
+    );
+    process.exit(1);
+  }
+} else if (!JWT_SECRET) {
+  JWT_SECRET = crypto.randomBytes(32).toString('hex');
+  console.warn(
+    'WARN: JWT_SECRET is not set. Using a temporary random secret for local development (sessions reset on restart).'
+  );
+}
+
+// Parse FRONTEND_URL (supports single origin or comma-separated origins)
+const ALLOWED_ORIGINS = (process.env.FRONTEND_URL || (IS_PRODUCTION ? '' : 'http://localhost:5173'))
+  .split(',')
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+if (IS_PRODUCTION && ALLOWED_ORIGINS.length === 0) {
+  console.warn(
+    'WARN: FRONTEND_URL is not set in production. Cross-origin browser requests will be blocked by CORS.'
+  );
+}
+
+function isOriginAllowed(origin) {
+  // Allow non-browser / same-origin requests with no Origin header (e.g., health checks, curl)
+  if (!origin) return true;
+  const normalized = origin.replace(/\/+$/, '');
+  if (!IS_PRODUCTION && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalized)) {
+    return true;
+  }
+  return ALLOWED_ORIGINS.includes(normalized);
+}
+
+const corsOptions = {
+  origin(origin, callback) {
+    if (isOriginAllowed(origin)) {
+      callback(null, true);
+      return;
+    }
+    const err = new Error('Origin not allowed by CORS policy.');
+    err.status = 403;
+    callback(err);
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+};
 
 const app = express();
 const server = http.createServer(app);
 const io = new SocketIOServer(server, {
   cors: {
-    origin: '*',
+    origin(origin, callback) {
+      if (isOriginAllowed(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error('Origin not allowed by Socket.io CORS policy.'));
+    },
+    credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
   },
 });
 
-app.use(cors());
+app.set('trust proxy', 1);
+app.use(cors(corsOptions));
 app.use(express.json({ limit: '2mb' }));
 
-// File upload setup
-const ALLOWED_EXTENSIONS = new Set(['.pdf', '.doc', '.docx', '.jpg', '.jpeg', '.png', '.webp']);
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase();
-    const safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
-    cb(null, `${Date.now()}-${uuidv4()}${safeExt}`);
-  },
-});
+// Helper to forward async route rejections to Express error middleware
+const asyncHandler = (fn) => (req, res, next) => {
+  Promise.resolve(fn(req, res, next)).catch(next);
+};
 
+// File upload setup (in-memory for stateless cloud hosting + private Supabase Storage)
+const ALLOWED_EXTENSIONS = new Set(['.pdf', '.doc', '.docx', '.jpg', '.jpeg', '.png', '.webp']);
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: {
     fileSize: 25 * 1024 * 1024, // 25 MB per file
     files: 15,
@@ -65,22 +137,33 @@ const upload = multer({
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
     if (!ALLOWED_EXTENSIONS.has(ext)) {
-      cb(new Error(`Unsupported file type: ${ext || 'unknown'}. Allowed: PDF, DOCX, DOC, JPG, PNG, WEBP.`));
+      cb(
+        new Error(
+          `Unsupported file type: ${ext || 'unknown'}. Allowed: PDF, DOCX, DOC, JPG, PNG, WEBP.`
+        )
+      );
       return;
     }
     cb(null, true);
   },
 });
 
+function buildStorageObjectPath(shopId, orderId, originalName) {
+  const ext = path.extname(originalName || '').toLowerCase();
+  const safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
+  return `orders/${shopId}/${orderId}/${Date.now()}-${uuidv4()}${safeExt}`;
+}
+
 // Socket.io rooms for instant real-time updates
 io.on('connection', (socket) => {
-  socket.on('join:shop-owner', (token) => {
+  socket.on('join:shop-owner', async (token) => {
     try {
       const payload = jwt.verify(String(token || ''), JWT_SECRET);
-      const shop = db.prepare('SELECT id FROM shops WHERE owner_id = ?').get(payload.sub);
-      if (shop) {
-        socket.join(`shop:${shop.id}`);
-        socket.emit('joined', { room: `shop:${shop.id}` });
+      const res = await query('SELECT id FROM shops WHERE owner_id = $1 LIMIT 1', [payload.sub]);
+      if (res.rowCount > 0) {
+        const shopId = res.rows[0].id;
+        socket.join(`shop:${shopId}`);
+        socket.emit('joined', { room: `shop:${shopId}` });
       }
     } catch {
       // Invalid token — ignore silently
@@ -122,27 +205,37 @@ function getAuthPayload(req) {
   }
 }
 
-function requireAuth(req, res, next) {
-  const payload = getAuthPayload(req);
-  if (!payload) {
-    res.status(401).json({ error: 'Authentication required' });
-    return;
+async function requireAuth(req, res, next) {
+  try {
+    const payload = getAuthPayload(req);
+    if (!payload) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    const userRes = await query(
+      'SELECT id, email, owner_name, role, created_at FROM users WHERE id = $1 LIMIT 1',
+      [payload.sub]
+    );
+    if (userRes.rowCount === 0) {
+      res.status(401).json({ error: 'User not found' });
+      return;
+    }
+    const userRow = userRes.rows[0];
+    const shopRes = await query('SELECT * FROM shops WHERE owner_id = $1 LIMIT 1', [userRow.id]);
+    req.user = serializeUser(userRow);
+    req.shop = shopRes.rows[0] || null;
+    next();
+  } catch (err) {
+    next(err);
   }
-  const userRow = db
-    .prepare('SELECT id, email, owner_name, role, created_at FROM users WHERE id = ?')
-    .get(payload.sub);
-  if (!userRow) {
-    res.status(401).json({ error: 'User not found' });
-    return;
-  }
-  const shop = db.prepare('SELECT * FROM shops WHERE owner_id = ?').get(userRow.id);
-  req.user = serializeUser(userRow);
-  req.shop = shop;
-  next();
 }
 
 function requireAdmin(req, res, next) {
-  requireAuth(req, res, () => {
+  void requireAuth(req, res, (err) => {
+    if (err) {
+      next(err);
+      return;
+    }
     if (req.user.role !== 'super_admin') {
       res.status(403).json({ error: 'Super Admin access required.' });
       return;
@@ -167,45 +260,6 @@ function requireActiveShop(req, res, next) {
   next();
 }
 
-function safeUnlinkStoredFile(storedName) {
-  if (!storedName || typeof storedName !== 'string') return;
-  const resolved = path.resolve(UPLOADS_DIR, path.basename(storedName));
-  if (!resolved.startsWith(path.resolve(UPLOADS_DIR))) return;
-  try {
-    if (fs.existsSync(resolved)) {
-      fs.unlinkSync(resolved);
-    }
-  } catch {
-    // Best-effort cleanup
-  }
-}
-
-function isStoredFileReferencedElsewhere(storedName, excludeItemId) {
-  const row = db
-    .prepare('SELECT id FROM order_items WHERE stored_name = ? AND id != ? AND file_deleted = 0 LIMIT 1')
-    .get(storedName, excludeItemId);
-  return Boolean(row);
-}
-
-function deleteOrderFiles(orderId) {
-  const items = db
-    .prepare('SELECT id, stored_name FROM order_items WHERE order_id = ? AND file_deleted = 0')
-    .all(orderId);
-
-  for (const item of items) {
-    if (item.stored_name && !isStoredFileReferencedElsewhere(item.stored_name, item.id)) {
-      safeUnlinkStoredFile(item.stored_name);
-    }
-    db.prepare('UPDATE order_items SET file_deleted = 1, file_url = NULL WHERE id = ?').run(item.id);
-  }
-
-  db.prepare(
-    `UPDATE orders SET files_deleted = 1, updated_at = ? WHERE id = ?`
-  ).run(new Date().toISOString(), orderId);
-
-  return items.length;
-}
-
 function toPublicOrder(order) {
   if (!order) return null;
   return {
@@ -214,67 +268,119 @@ function toPublicOrder(order) {
   };
 }
 
-function runAutoCleanup24h() {
-  const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  const staleOrders = db
-    .prepare(
-      `SELECT id, shop_id FROM orders
-       WHERE files_deleted = 0
-         AND (
-           created_at <= ?
-           OR (order_status IN ('completed', 'cancelled') AND updated_at <= ?)
-         )`
-    )
-    .all(cutoffIso, cutoffIso);
+/**
+ * Marks all active items for an order as deleted inside a DB transaction and returns
+ * the storage object keys that are safe to remove from Supabase Storage.
+ */
+async function markOrderFilesDeletedTx(orderId, client) {
+  const itemsRes = await query(
+    `SELECT id, stored_name
+     FROM order_items
+     WHERE order_id = $1 AND file_deleted = FALSE`,
+    [orderId],
+    client
+  );
 
-  let cleanedOrders = 0;
-  for (const o of staleOrders) {
-    deleteOrderFiles(o.id);
-    cleanedOrders += 1;
-    const updated = serializeOrder(db.prepare('SELECT * FROM orders WHERE id = ?').get(o.id));
-    if (updated) {
-      io.to(`shop:${o.shop_id}`).emit('order:updated', updated);
-      io.to(`order:${o.id}`).emit('order:updated', toPublicOrder(updated));
-    }
-  }
-  return cleanedOrders;
-}
-
-// Keep periodic automatic 24h cleanup running every 6 hours (not on immediate startup so
-// Super Admin can inspect and manually purge expired files in /admin/maintenance).
-setInterval(runAutoCleanup24h, 6 * 60 * 60 * 1000);
-
-function getMaintenanceSnapshot() {
-  const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-
-  // Expired files (>24h old, still marked present in DB)
-  const expiredRows = db
-    .prepare(
-      `SELECT oi.id, oi.order_id, oi.file_name, oi.stored_name, oi.file_type, oi.file_size,
-              o.token_number, o.customer_name, o.order_status, o.created_at,
-              s.id as shop_id, s.shop_name, s.slug as shop_slug
-       FROM order_items oi
-       JOIN orders o ON o.id = oi.order_id
-       JOIN shops s ON s.id = o.shop_id
-       WHERE oi.file_deleted = 0
-         AND o.created_at <= ?
-       ORDER BY o.created_at ASC`
-    )
-    .all(cutoffIso);
-
-  const expiredFiles = expiredRows.map((r) => {
-    const filePath = r.stored_name ? path.resolve(UPLOADS_DIR, path.basename(r.stored_name)) : '';
-    let diskSize = Number(r.file_size || 0);
-    let existsOnDisk = false;
-    if (filePath && filePath.startsWith(path.resolve(UPLOADS_DIR)) && fs.existsSync(filePath)) {
-      existsOnDisk = true;
-      try {
-        diskSize = fs.statSync(filePath).size;
-      } catch {
-        // ignore
+  const pathsToDelete = [];
+  for (const item of itemsRes.rows) {
+    await query('UPDATE order_items SET file_deleted = TRUE, file_url = NULL WHERE id = $1', [item.id], client);
+    if (item.stored_name) {
+      const refRes = await query(
+        'SELECT 1 FROM order_items WHERE stored_name = $1 AND file_deleted = FALSE LIMIT 1',
+        [item.stored_name],
+        client
+      );
+      if (refRes.rowCount === 0) {
+        pathsToDelete.push(item.stored_name);
       }
     }
-    const ageHours = Math.max(24, Math.floor((Date.now() - new Date(r.created_at).getTime()) / 3_600_000));
+  }
+
+  await query('UPDATE orders SET files_deleted = TRUE, updated_at = NOW() WHERE id = $1', [orderId], client);
+
+  return {
+    deletedCount: itemsRes.rowCount,
+    pathsToDelete,
+  };
+}
+
+async function runAutoCleanup24h() {
+  if (!isStorageConfigured()) return 0;
+
+  try {
+    const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const staleRes = await query(
+      `SELECT id, shop_id FROM orders
+       WHERE files_deleted = FALSE
+         AND (
+           created_at <= $1
+           OR (order_status IN ('completed', 'cancelled') AND updated_at <= $1)
+         )`,
+      [cutoffIso]
+    );
+
+    let cleanedOrders = 0;
+    for (const o of staleRes.rows) {
+      const { pathsToDelete } = await withTransaction((client) => markOrderFilesDeletedTx(o.id, client));
+      if (pathsToDelete.length > 0) {
+        try {
+          await deleteStorageObjects(pathsToDelete);
+        } catch (storageErr) {
+          console.error(`Auto-cleanup storage delete error for order ${o.id}:`, storageErr.message);
+        }
+      }
+      cleanedOrders += 1;
+
+      const updatedRes = await query('SELECT * FROM orders WHERE id = $1 LIMIT 1', [o.id]);
+      if (updatedRes.rowCount > 0) {
+        const updated = await serializeOrder(updatedRes.rows[0]);
+        io.to(`shop:${o.shop_id}`).emit('order:updated', updated);
+        io.to(`order:${o.id}`).emit('order:updated', toPublicOrder(updated));
+      }
+    }
+    return cleanedOrders;
+  } catch (err) {
+    console.error('Auto-cleanup job failed:', err.message);
+    return 0;
+  }
+}
+
+async function getMaintenanceSnapshot() {
+  const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+  const expiredRes = await query(
+    `SELECT oi.id, oi.order_id, oi.file_name, oi.stored_name, oi.file_type, oi.file_size,
+            o.token_number, o.customer_name, o.order_status, o.created_at,
+            s.id AS shop_id, s.shop_name, s.slug AS shop_slug
+     FROM order_items oi
+     JOIN orders o ON o.id = oi.order_id
+     JOIN shops s ON s.id = o.shop_id
+     WHERE oi.file_deleted = FALSE
+       AND o.created_at <= $1
+     ORDER BY o.created_at ASC`,
+    [cutoffIso]
+  );
+
+  const activeRefsRes = await query(
+    'SELECT stored_name, file_size FROM order_items WHERE file_deleted = FALSE AND stored_name IS NOT NULL'
+  );
+  const referencedSet = new Set(activeRefsRes.rows.map((r) => r.stored_name));
+
+  let storageObjects = [];
+  let storageAvailable = isStorageConfigured();
+  let storageObjectMap = new Map();
+
+  if (storageAvailable) {
+    storageObjects = await listAllStorageObjects('');
+    storageObjectMap = new Map(storageObjects.map((obj) => [obj.stored_name, obj]));
+  }
+
+  const expiredFiles = expiredRes.rows.map((r) => {
+    const bucketObj = r.stored_name ? storageObjectMap.get(r.stored_name) : null;
+    const ageHours = Math.max(
+      24,
+      Math.floor((Date.now() - new Date(r.created_at).getTime()) / 3_600_000)
+    );
     return {
       item_id: r.id,
       order_id: r.order_id,
@@ -286,48 +392,35 @@ function getMaintenanceSnapshot() {
       order_status: r.order_status,
       file_name: r.file_name,
       file_type: r.file_type,
-      file_size: diskSize,
-      exists_on_disk: existsOnDisk,
-      created_at: r.created_at,
+      file_size: Number(bucketObj?.file_size ?? r.file_size ?? 0),
+      exists_on_disk: Boolean(bucketObj),
+      created_at: new Date(r.created_at).toISOString(),
       age_hours: ageHours,
     };
   });
 
-  // Active DB-referenced stored names
-  const activeRefs = db
-    .prepare('SELECT stored_name, file_size FROM order_items WHERE file_deleted = 0 AND stored_name IS NOT NULL')
-    .all();
-  const referencedSet = new Set(activeRefs.map((r) => path.basename(r.stored_name)));
-
-  // Scan disk for orphaned files not referenced by any active order_item
   const orphanedFiles = [];
-  let activeDiskBytes = 0;
-  let activeDiskCount = 0;
+  let activeStorageBytes = 0;
+  let activeFilesCount = 0;
 
-  if (fs.existsSync(UPLOADS_DIR)) {
-    const entries = fs.readdirSync(UPLOADS_DIR);
-    for (const entry of entries) {
-      if (entry === '.gitkeep') continue;
-      const fullPath = path.resolve(UPLOADS_DIR, entry);
-      if (!fullPath.startsWith(path.resolve(UPLOADS_DIR))) continue;
-      try {
-        const stat = fs.statSync(fullPath);
-        if (!stat.isFile()) continue;
-        if (referencedSet.has(entry)) {
-          activeDiskBytes += stat.size;
-          activeDiskCount += 1;
-        } else {
-          orphanedFiles.push({
-            stored_name: entry,
-            file_size: stat.size,
-            modified_at: stat.mtime.toISOString(),
-            age_hours: Math.floor((Date.now() - stat.mtimeMs) / 3_600_000),
-          });
-        }
-      } catch {
-        // ignore unreadable entries
+  if (storageAvailable) {
+    for (const obj of storageObjects) {
+      if (referencedSet.has(obj.stored_name)) {
+        activeStorageBytes += obj.file_size;
+        activeFilesCount += 1;
+      } else {
+        const modMs = new Date(obj.modified_at).getTime();
+        orphanedFiles.push({
+          stored_name: obj.stored_name,
+          file_size: obj.file_size,
+          modified_at: obj.modified_at,
+          age_hours: Math.max(0, Math.floor((Date.now() - modMs) / 3_600_000)),
+        });
       }
     }
+  } else {
+    activeFilesCount = activeRefsRes.rowCount;
+    activeStorageBytes = activeRefsRes.rows.reduce((sum, r) => sum + Number(r.file_size || 0), 0);
   }
 
   const expiredBytes = expiredFiles.reduce((sum, f) => sum + f.file_size, 0);
@@ -337,8 +430,8 @@ function getMaintenanceSnapshot() {
     expired_files: expiredFiles,
     orphaned_files: orphanedFiles,
     summary: {
-      active_files_count: activeDiskCount,
-      active_storage_bytes: activeDiskBytes,
+      active_files_count: activeFilesCount,
+      active_storage_bytes: activeStorageBytes,
       expired_files_count: expiredFiles.length,
       expired_storage_bytes: expiredBytes,
       orphaned_files_count: orphanedFiles.length,
@@ -348,14 +441,13 @@ function getMaintenanceSnapshot() {
   };
 }
 
-async function detectPageCountServer(filePath, mimeType, originalName, clientPageCount) {
+async function detectPageCountFromBuffer(buffer, mimeType, originalName, clientPageCount) {
   const ext = path.extname(originalName || '').toLowerCase();
   const fallback = Math.max(1, Math.min(5000, Math.floor(Number(clientPageCount) || 1)));
 
   if (ext === '.pdf' || mimeType === 'application/pdf') {
     try {
-      const bytes = fs.readFileSync(filePath);
-      const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+      const doc = await PDFDocument.load(buffer, { ignoreEncryption: true });
       const count = doc.getPageCount();
       if (count > 0) return count;
     } catch {
@@ -370,114 +462,142 @@ async function detectPageCountServer(filePath, mimeType, originalName, clientPag
   return fallback;
 }
 
-// -------------------- Health & Demo --------------------
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'qrint', timestamp: new Date().toISOString() });
-});
+// -------------------- Health & Featured Shop --------------------
+app.get(
+  '/api/health',
+  asyncHandler(async (_req, res) => {
+    await query('SELECT 1');
+    res.json({
+      ok: true,
+      service: 'qrint',
+      database: 'connected',
+      storage_configured: isStorageConfigured(),
+      timestamp: new Date().toISOString(),
+    });
+  })
+);
 
-app.get('/api/public/featured-shop', (_req, res) => {
-  const shop = db.prepare('SELECT * FROM shops WHERE slug = ?').get('campus-express');
-  if (!shop) {
-    const anyShop = db.prepare('SELECT * FROM shops ORDER BY created_at ASC LIMIT 1').get();
-    res.json({ shop: serializeShop(anyShop, false) });
-    return;
-  }
-  res.json({ shop: serializeShop(shop, false) });
-});
+app.get(
+  '/api/public/featured-shop',
+  asyncHandler(async (_req, res) => {
+    const shopRes = await query(
+      `SELECT * FROM shops
+       WHERE account_status = 'active' AND is_open = TRUE
+       ORDER BY created_at ASC
+       LIMIT 1`
+    );
+    res.json({ shop: serializeShop(shopRes.rows[0] || null, false) });
+  })
+);
 
 // -------------------- Auth Routes --------------------
-app.post('/api/auth/signup', (req, res) => {
-  const { email, password, owner_name, shop_name, location, slug } = req.body || {};
-  const cleanEmail = String(email || '').trim().toLowerCase();
-  const cleanPassword = String(password || '');
-  const cleanOwner = String(owner_name || '').trim();
-  const cleanShop = String(shop_name || '').trim();
-  const cleanLocation = String(location || '').trim();
+app.post(
+  '/api/auth/signup',
+  asyncHandler(async (req, res) => {
+    const { email, password, owner_name, shop_name, location, slug } = req.body || {};
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanPassword = String(password || '');
+    const cleanOwner = String(owner_name || '').trim();
+    const cleanShop = String(shop_name || '').trim();
+    const cleanLocation = String(location || '').trim();
 
-  if (!cleanEmail || !cleanEmail.includes('@')) {
-    res.status(400).json({ error: 'Please enter a valid email address.' });
-    return;
-  }
-  if (cleanPassword.length < 6) {
-    res.status(400).json({ error: 'Password must be at least 6 characters.' });
-    return;
-  }
-  if (!cleanOwner) {
-    res.status(400).json({ error: 'Owner name is required.' });
-    return;
-  }
-  if (!cleanShop) {
-    res.status(400).json({ error: 'Shop name is required.' });
-    return;
-  }
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (cleanPassword.length < 6) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      return;
+    }
+    if (!cleanOwner) {
+      res.status(400).json({ error: 'Owner name is required.' });
+      return;
+    }
+    if (!cleanShop) {
+      res.status(400).json({ error: 'Shop name is required.' });
+      return;
+    }
 
-  const exists = db.prepare('SELECT id FROM users WHERE email = ?').get(cleanEmail);
-  if (exists) {
-    res.status(409).json({ error: 'An account with this email already exists.' });
-    return;
-  }
+    const exists = await query('SELECT id FROM users WHERE email = $1 LIMIT 1', [cleanEmail]);
+    if (exists.rowCount > 0) {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
 
-  const userId = uuidv4();
-  const shopId = uuidv4();
-  const uniqueSlug = ensureUniqueSlug(slug || cleanShop);
-  const hash = bcrypt.hashSync(cleanPassword, 10);
+    const userId = uuidv4();
+    const shopId = uuidv4();
+    const hash = bcrypt.hashSync(cleanPassword, 10);
+    const initialAccountStatus = process.env.REQUIRE_SHOP_APPROVAL === 'true' ? 'pending' : 'active';
+    const initialIsOpen = initialAccountStatus === 'active';
 
-  const initialAccountStatus = process.env.REQUIRE_SHOP_APPROVAL === 'true' ? 'pending' : 'active';
-  const initialIsOpen = initialAccountStatus === 'active' ? 1 : 0;
+    const { userRow, shopRow } = await withTransaction(async (client) => {
+      const uniqueSlug = await ensureUniqueSlug(slug || cleanShop, null, client);
 
-  db.prepare(
-    `INSERT INTO users (id, email, password_hash, owner_name, role) VALUES (?, ?, ?, ?, 'shop_owner')`
-  ).run(userId, cleanEmail, hash, cleanOwner);
+      const uRes = await query(
+        `INSERT INTO users (id, email, password_hash, owner_name, role)
+         VALUES ($1, $2, $3, $4, 'shop_owner')
+         RETURNING id, email, owner_name, role, created_at`,
+        [userId, cleanEmail, hash, cleanOwner],
+        client
+      );
 
-  db.prepare(
-    `INSERT INTO shops (id, owner_id, shop_name, slug, location, contact_email, is_open, account_status, currency, rates)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, '₹', ?)`
-  ).run(
-    shopId,
-    userId,
-    cleanShop,
-    uniqueSlug,
-    cleanLocation,
-    cleanEmail,
-    initialIsOpen,
-    initialAccountStatus,
-    JSON.stringify(DEFAULT_RATES)
-  );
+      const sRes = await query(
+        `INSERT INTO shops (id, owner_id, shop_name, slug, location, contact_email, is_open, account_status, currency, rates)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '₹', $9::jsonb)
+         RETURNING *`,
+        [
+          shopId,
+          userId,
+          cleanShop,
+          uniqueSlug,
+          cleanLocation,
+          cleanEmail,
+          initialIsOpen,
+          initialAccountStatus,
+          JSON.stringify(DEFAULT_RATES),
+        ],
+        client
+      );
 
-  const user = serializeUser(
-    db.prepare('SELECT id, email, owner_name, role, created_at FROM users WHERE id = ?').get(userId)
-  );
-  const shop = db.prepare('SELECT * FROM shops WHERE id = ?').get(shopId);
-  const token = signToken(user);
+      return { userRow: uRes.rows[0], shopRow: sRes.rows[0] };
+    });
 
-  res.status(201).json({
-    token,
-    user,
-    shop: serializeShop(shop, true),
-  });
-});
+    const user = serializeUser(userRow);
+    const token = signToken(user);
 
-app.post('/api/auth/login', (req, res) => {
-  const { email, password } = req.body || {};
-  const cleanEmail = String(email || '').trim().toLowerCase();
-  const cleanPassword = String(password || '');
+    res.status(201).json({
+      token,
+      user,
+      shop: serializeShop(shopRow, true),
+    });
+  })
+);
 
-  const userRow = db.prepare('SELECT * FROM users WHERE email = ?').get(cleanEmail);
-  if (!userRow || !bcrypt.compareSync(cleanPassword, userRow.password_hash)) {
-    res.status(401).json({ error: 'Invalid email or password.' });
-    return;
-  }
+app.post(
+  '/api/auth/login',
+  asyncHandler(async (req, res) => {
+    const { email, password } = req.body || {};
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanPassword = String(password || '');
 
-  const shop = db.prepare('SELECT * FROM shops WHERE owner_id = ?').get(userRow.id);
-  const user = serializeUser(userRow);
-  const token = signToken(user);
+    const userRes = await query('SELECT * FROM users WHERE email = $1 LIMIT 1', [cleanEmail]);
+    const userRow = userRes.rows[0];
+    if (!userRow || !bcrypt.compareSync(cleanPassword, userRow.password_hash)) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
 
-  res.json({
-    token,
-    user,
-    shop: serializeShop(shop, true),
-  });
-});
+    const shopRes = await query('SELECT * FROM shops WHERE owner_id = $1 LIMIT 1', [userRow.id]);
+    const user = serializeUser(userRow);
+    const token = signToken(user);
+
+    res.json({
+      token,
+      user,
+      shop: serializeShop(shopRes.rows[0] || null, true),
+    });
+  })
+);
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
   res.json({
@@ -487,222 +607,294 @@ app.get('/api/auth/me', requireAuth, (req, res) => {
 });
 
 // -------------------- Shop Owner Profile & Pricing --------------------
-app.put('/api/shop', requireAuth, requireActiveShop, (req, res) => {
-  const { shop_name, owner_name, location, contact_email, slug, is_open, currency } = req.body || {};
-  const current = req.shop;
-  if (!current) {
-    res.status(404).json({ error: 'Shop not found.' });
-    return;
-  }
+app.put(
+  '/api/shop',
+  requireAuth,
+  requireActiveShop,
+  asyncHandler(async (req, res) => {
+    const { shop_name, owner_name, location, contact_email, slug, is_open, currency } = req.body || {};
+    const current = req.shop;
 
-  const nextShopName = shop_name !== undefined ? String(shop_name).trim() : current.shop_name;
-  if (!nextShopName) {
-    res.status(400).json({ error: 'Shop name cannot be empty.' });
-    return;
-  }
+    const nextShopName = shop_name !== undefined ? String(shop_name).trim() : current.shop_name;
+    if (!nextShopName) {
+      res.status(400).json({ error: 'Shop name cannot be empty.' });
+      return;
+    }
 
-  const nextLocation = location !== undefined ? String(location).trim() : current.location;
-  const nextContact = contact_email !== undefined ? String(contact_email).trim() : current.contact_email;
-  const nextIsOpen = is_open !== undefined ? (is_open ? 1 : 0) : current.is_open;
-  const nextCurrency = currency !== undefined ? String(currency).trim().slice(0, 4) || '₹' : current.currency;
-  const nextSlug =
-    slug !== undefined && String(slug).trim() && String(slug).trim() !== current.slug
-      ? ensureUniqueSlug(String(slug), current.id)
-      : current.slug;
+    const nextLocation = location !== undefined ? String(location).trim() : current.location;
+    const nextContact = contact_email !== undefined ? String(contact_email).trim() : current.contact_email;
+    const nextIsOpen = is_open !== undefined ? Boolean(is_open) : Boolean(current.is_open);
+    const nextCurrency =
+      currency !== undefined ? String(currency).trim().slice(0, 4) || '₹' : current.currency;
 
-  if (owner_name !== undefined && String(owner_name).trim()) {
-    db.prepare('UPDATE users SET owner_name = ? WHERE id = ?').run(String(owner_name).trim(), req.user.id);
-  }
+    const { updatedShop, updatedUser } = await withTransaction(async (client) => {
+      const nextSlug =
+        slug !== undefined && String(slug).trim() && String(slug).trim() !== current.slug
+          ? await ensureUniqueSlug(String(slug), current.id, client)
+          : current.slug;
 
-  db.prepare(
-    `UPDATE shops SET shop_name = ?, slug = ?, location = ?, contact_email = ?, is_open = ?, currency = ? WHERE id = ?`
-  ).run(nextShopName, nextSlug, nextLocation, nextContact, nextIsOpen, nextCurrency, current.id);
+      if (owner_name !== undefined && String(owner_name).trim()) {
+        await query('UPDATE users SET owner_name = $1 WHERE id = $2', [String(owner_name).trim(), req.user.id], client);
+      }
 
-  const updatedShop = db.prepare('SELECT * FROM shops WHERE id = ?').get(current.id);
-  const updatedUser = serializeUser(
-    db.prepare('SELECT id, email, owner_name, role, created_at FROM users WHERE id = ?').get(req.user.id)
-  );
-  const publicShop = serializeShop(updatedShop, false);
+      const sRes = await query(
+        `UPDATE shops
+         SET shop_name = $1, slug = $2, location = $3, contact_email = $4, is_open = $5, currency = $6
+         WHERE id = $7
+         RETURNING *`,
+        [nextShopName, nextSlug, nextLocation, nextContact, nextIsOpen, nextCurrency, current.id],
+        client
+      );
 
-  io.to(`shop:${current.id}`).emit('shop:updated', serializeShop(updatedShop, true));
-  io.to(`public:${current.slug}`).emit('shop:updated', publicShop);
-  if (nextSlug !== current.slug) {
-    io.to(`public:${nextSlug}`).emit('shop:updated', publicShop);
-  }
+      const uRes = await query(
+        'SELECT id, email, owner_name, role, created_at FROM users WHERE id = $1 LIMIT 1',
+        [req.user.id],
+        client
+      );
 
-  res.json({
-    user: updatedUser,
-    shop: serializeShop(updatedShop, true),
-  });
-});
+      return { updatedShop: sRes.rows[0], updatedUser: serializeUser(uRes.rows[0]) };
+    });
 
-app.put('/api/shop/rates', requireAuth, requireActiveShop, (req, res) => {
-  const current = req.shop;
-  if (!current) {
-    res.status(404).json({ error: 'Shop not found.' });
-    return;
-  }
+    const publicShop = serializeShop(updatedShop, false);
+    io.to(`shop:${current.id}`).emit('shop:updated', serializeShop(updatedShop, true));
+    io.to(`public:${current.slug}`).emit('shop:updated', publicShop);
+    if (updatedShop.slug !== current.slug) {
+      io.to(`public:${updatedShop.slug}`).emit('shop:updated', publicShop);
+    }
 
-  const nextRates = normalizeRates(req.body?.rates ?? req.body);
-  const nextCurrency =
-    req.body?.currency !== undefined
-      ? String(req.body.currency).trim().slice(0, 4) || current.currency
-      : current.currency;
+    res.json({
+      user: updatedUser,
+      shop: serializeShop(updatedShop, true),
+    });
+  })
+);
 
-  db.prepare('UPDATE shops SET rates = ?, currency = ? WHERE id = ?').run(
-    JSON.stringify(nextRates),
-    nextCurrency,
-    current.id
-  );
+app.put(
+  '/api/shop/rates',
+  requireAuth,
+  requireActiveShop,
+  asyncHandler(async (req, res) => {
+    const current = req.shop;
+    const nextRates = normalizeRates(req.body?.rates ?? req.body);
+    const nextCurrency =
+      req.body?.currency !== undefined
+        ? String(req.body.currency).trim().slice(0, 4) || current.currency
+        : current.currency;
 
-  const updatedShop = db.prepare('SELECT * FROM shops WHERE id = ?').get(current.id);
-  io.to(`shop:${current.id}`).emit('shop:updated', serializeShop(updatedShop, true));
-  io.to(`public:${current.slug}`).emit('shop:updated', serializeShop(updatedShop, false));
+    const updatedRes = await query(
+      `UPDATE shops SET rates = $1::jsonb, currency = $2 WHERE id = $3 RETURNING *`,
+      [JSON.stringify(nextRates), nextCurrency, current.id]
+    );
 
-  res.json({ shop: serializeShop(updatedShop, true) });
-});
+    const updatedShop = updatedRes.rows[0];
+    io.to(`shop:${current.id}`).emit('shop:updated', serializeShop(updatedShop, true));
+    io.to(`public:${current.slug}`).emit('shop:updated', serializeShop(updatedShop, false));
+
+    res.json({ shop: serializeShop(updatedShop, true) });
+  })
+);
 
 // -------------------- Owner Order Management --------------------
-app.get('/api/orders', requireAuth, (req, res) => {
-  const shop = req.shop;
-  if (!shop) {
-    res.status(404).json({ error: 'Shop not found.' });
-    return;
-  }
-
-  const statusFilter = String(req.query.status || '').trim();
-  let rows;
-  if (['pending', 'printing', 'completed', 'cancelled'].includes(statusFilter)) {
-    rows = db
-      .prepare('SELECT * FROM orders WHERE shop_id = ? AND order_status = ? ORDER BY created_at DESC')
-      .all(shop.id, statusFilter);
-  } else {
-    rows = db
-      .prepare('SELECT * FROM orders WHERE shop_id = ? ORDER BY created_at DESC')
-      .all(shop.id);
-  }
-
-  const orders = rows.map((row) => serializeOrder(row));
-  res.json({ orders });
-});
-
-app.patch('/api/orders/:orderId', requireAuth, requireActiveShop, (req, res) => {
-  const order = db
-    .prepare('SELECT * FROM orders WHERE id = ? AND shop_id = ?')
-    .get(req.params.orderId, req.shop.id);
-
-  if (!order) {
-    res.status(404).json({ error: 'Order not found.' });
-    return;
-  }
-
-  const { order_status, payment_status } = req.body || {};
-  const nextOrderStatus = ['pending', 'printing', 'completed', 'cancelled'].includes(order_status)
-    ? order_status
-    : order.order_status;
-  const nextPaymentStatus = ['unpaid', 'paid'].includes(payment_status)
-    ? payment_status
-    : order.payment_status;
-
-  db.prepare(
-    'UPDATE orders SET order_status = ?, payment_status = ?, updated_at = ? WHERE id = ?'
-  ).run(nextOrderStatus, nextPaymentStatus, new Date().toISOString(), order.id);
-
-  const updated = serializeOrder(db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id));
-  io.to(`shop:${req.shop.id}`).emit('order:updated', updated);
-  io.to(`order:${order.id}`).emit('order:updated', toPublicOrder(updated));
-
-  res.json({ order: updated });
-});
-
-app.delete('/api/orders/:orderId/files', requireAuth, requireActiveShop, (req, res) => {
-  const order = db
-    .prepare('SELECT * FROM orders WHERE id = ? AND shop_id = ?')
-    .get(req.params.orderId, req.shop.id);
-
-  if (!order) {
-    res.status(404).json({ error: 'Order not found.' });
-    return;
-  }
-
-  const deletedCount = deleteOrderFiles(order.id);
-  const updated = serializeOrder(db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id));
-
-  io.to(`shop:${req.shop.id}`).emit('order:updated', updated);
-  io.to(`order:${order.id}`).emit('order:updated', toPublicOrder(updated));
-
-  res.json({ order: updated, deletedCount });
-});
-
-app.post('/api/orders/cleanup', requireAuth, requireActiveShop, (req, res) => {
-  const targetOrders = db
-    .prepare(
-      `SELECT id FROM orders
-       WHERE shop_id = ?
-         AND files_deleted = 0
-         AND order_status IN ('completed', 'cancelled')`
-    )
-    .all(req.shop.id);
-
-  let cleanedOrders = 0;
-  for (const o of targetOrders) {
-    deleteOrderFiles(o.id);
-    cleanedOrders += 1;
-    const updated = serializeOrder(db.prepare('SELECT * FROM orders WHERE id = ?').get(o.id));
-    if (updated) {
-      io.to(`shop:${req.shop.id}`).emit('order:updated', updated);
-      io.to(`order:${o.id}`).emit('order:updated', toPublicOrder(updated));
+app.get(
+  '/api/orders',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const shop = req.shop;
+    if (!shop) {
+      res.status(404).json({ error: 'Shop not found.' });
+      return;
     }
-  }
 
-  res.json({ cleanedOrders });
-});
+    const statusFilter = String(req.query.status || '').trim();
+    const orderRes = ['pending', 'printing', 'completed', 'cancelled'].includes(statusFilter)
+      ? await query(
+          'SELECT * FROM orders WHERE shop_id = $1 AND order_status = $2 ORDER BY created_at DESC',
+          [shop.id, statusFilter]
+        )
+      : await query('SELECT * FROM orders WHERE shop_id = $1 ORDER BY created_at DESC', [shop.id]);
+
+    const orders = await serializeOrdersBatch(orderRes.rows);
+    res.json({ orders });
+  })
+);
+
+app.patch(
+  '/api/orders/:orderId',
+  requireAuth,
+  requireActiveShop,
+  asyncHandler(async (req, res) => {
+    const orderRes = await query('SELECT * FROM orders WHERE id = $1 AND shop_id = $2 LIMIT 1', [
+      req.params.orderId,
+      req.shop.id,
+    ]);
+    if (orderRes.rowCount === 0) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+
+    const order = orderRes.rows[0];
+    const { order_status, payment_status } = req.body || {};
+    const nextOrderStatus = ['pending', 'printing', 'completed', 'cancelled'].includes(order_status)
+      ? order_status
+      : order.order_status;
+    const nextPaymentStatus = ['unpaid', 'paid'].includes(payment_status)
+      ? payment_status
+      : order.payment_status;
+
+    const updatedRes = await query(
+      `UPDATE orders
+       SET order_status = $1, payment_status = $2, updated_at = NOW()
+       WHERE id = $3
+       RETURNING *`,
+      [nextOrderStatus, nextPaymentStatus, order.id]
+    );
+
+    const updated = await serializeOrder(updatedRes.rows[0]);
+    io.to(`shop:${req.shop.id}`).emit('order:updated', updated);
+    io.to(`order:${order.id}`).emit('order:updated', toPublicOrder(updated));
+
+    res.json({ order: updated });
+  })
+);
+
+app.delete(
+  '/api/orders/:orderId/files',
+  requireAuth,
+  requireActiveShop,
+  asyncHandler(async (req, res) => {
+    const orderRes = await query('SELECT id FROM orders WHERE id = $1 AND shop_id = $2 LIMIT 1', [
+      req.params.orderId,
+      req.shop.id,
+    ]);
+    if (orderRes.rowCount === 0) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+
+    const orderId = orderRes.rows[0].id;
+    const { deletedCount, pathsToDelete } = await withTransaction((client) =>
+      markOrderFilesDeletedTx(orderId, client)
+    );
+
+    if (pathsToDelete.length > 0) {
+      await deleteStorageObjects(pathsToDelete);
+    }
+
+    const updatedRes = await query('SELECT * FROM orders WHERE id = $1 LIMIT 1', [orderId]);
+    const updated = await serializeOrder(updatedRes.rows[0]);
+
+    io.to(`shop:${req.shop.id}`).emit('order:updated', updated);
+    io.to(`order:${orderId}`).emit('order:updated', toPublicOrder(updated));
+
+    res.json({ order: updated, deletedCount });
+  })
+);
+
+app.post(
+  '/api/orders/cleanup',
+  requireAuth,
+  requireActiveShop,
+  asyncHandler(async (req, res) => {
+    const targetRes = await query(
+      `SELECT id FROM orders
+       WHERE shop_id = $1
+         AND files_deleted = FALSE
+         AND order_status IN ('completed', 'cancelled')`,
+      [req.shop.id]
+    );
+
+    let cleanedOrders = 0;
+    const allPaths = [];
+
+    await withTransaction(async (client) => {
+      for (const o of targetRes.rows) {
+        const { pathsToDelete } = await markOrderFilesDeletedTx(o.id, client);
+        allPaths.push(...pathsToDelete);
+        cleanedOrders += 1;
+      }
+    });
+
+    if (allPaths.length > 0) {
+      await deleteStorageObjects(allPaths);
+    }
+
+    if (targetRes.rowCount > 0) {
+      const updatedRows = await query('SELECT * FROM orders WHERE id = ANY($1::text[])', [
+        targetRes.rows.map((r) => r.id),
+      ]);
+      const serialized = await serializeOrdersBatch(updatedRows.rows);
+      for (const order of serialized) {
+        io.to(`shop:${req.shop.id}`).emit('order:updated', order);
+        io.to(`order:${order.id}`).emit('order:updated', toPublicOrder(order));
+      }
+    }
+
+    res.json({ cleanedOrders });
+  })
+);
 
 // -------------------- Authenticated File Preview / Download --------------------
-app.get('/api/files/:itemId', requireAuth, (req, res) => {
-  const row = db
-    .prepare(
+app.get(
+  '/api/files/:itemId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const fileRes = await query(
       `SELECT oi.*, o.shop_id
        FROM order_items oi
        JOIN orders o ON o.id = oi.order_id
-       WHERE oi.id = ? AND o.shop_id = ?`
-    )
-    .get(req.params.itemId, req.shop.id);
+       WHERE oi.id = $1 AND o.shop_id = $2
+       LIMIT 1`,
+      [req.params.itemId, req.shop?.id]
+    );
 
-  if (!row) {
-    res.status(404).json({ error: 'File not found.' });
-    return;
-  }
-  if (row.file_deleted || !row.stored_name) {
-    res.status(410).json({ error: 'This file was permanently deleted for customer privacy.' });
-    return;
-  }
+    if (fileRes.rowCount === 0) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
 
-  const filePath = path.resolve(UPLOADS_DIR, path.basename(row.stored_name));
-  if (!filePath.startsWith(path.resolve(UPLOADS_DIR)) || !fs.existsSync(filePath)) {
-    res.status(404).json({ error: 'File is no longer available on disk.' });
-    return;
-  }
+    const row = fileRes.rows[0];
+    if (row.file_deleted || !row.stored_name) {
+      res.status(410).json({ error: 'This file was permanently deleted for customer privacy.' });
+      return;
+    }
 
-  const download = req.query.download === '1';
-  const safeName = String(row.file_name || 'document').replace(/["\r\n]/g, '');
-  res.setHeader('Content-Type', row.file_type || 'application/octet-stream');
-  res.setHeader(
-    'Content-Disposition',
-    `${download ? 'attachment' : 'inline'}; filename="${safeName}"`
-  );
-  res.sendFile(filePath);
-});
+    let buffer;
+    try {
+      buffer = await downloadFileBuffer(row.stored_name);
+    } catch (err) {
+      if (err.code === 'STORAGE_NOT_FOUND') {
+        res.status(404).json({ error: 'File is no longer available in storage.' });
+        return;
+      }
+      throw err;
+    }
+
+    const download = req.query.download === '1';
+    const safeName = String(row.file_name || 'document').replace(/["\r\n]/g, '');
+    res.setHeader('Content-Type', row.file_type || 'application/octet-stream');
+    res.setHeader(
+      'Content-Disposition',
+      `${download ? 'attachment' : 'inline'}; filename="${safeName}"`
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Length', buffer.length);
+    res.send(buffer);
+  })
+);
 
 // -------------------- Public Customer Flow --------------------
-app.get('/api/public/shops/:slug', (req, res) => {
-  const shop = db.prepare('SELECT * FROM shops WHERE slug = ?').get(req.params.slug);
-  if (!shop) {
-    res.status(404).json({ error: 'Print shop not found.' });
-    return;
-  }
-  res.json({ shop: serializeShop(shop, false) });
-});
+app.get(
+  '/api/public/shops/:slug',
+  asyncHandler(async (req, res) => {
+    const shopRes = await query('SELECT * FROM shops WHERE slug = $1 LIMIT 1', [req.params.slug]);
+    if (shopRes.rowCount === 0) {
+      res.status(404).json({ error: 'Print shop not found.' });
+      return;
+    }
+    res.json({ shop: serializeShop(shopRes.rows[0], false) });
+  })
+);
 
 app.post(
   '/api/public/shops/:slug/orders',
@@ -715,32 +907,23 @@ app.post(
       next();
     });
   },
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const uploadedFiles = req.files || [];
-    const cleanupUploaded = () => {
-      for (const f of uploadedFiles) {
-        try {
-          if (fs.existsSync(f.path)) fs.unlinkSync(f.path);
-        } catch {
-          // ignore
-        }
-      }
-    };
+    const uploadedObjectPaths = [];
 
     try {
-      const shop = db.prepare('SELECT * FROM shops WHERE slug = ?').get(req.params.slug);
-      if (!shop) {
-        cleanupUploaded();
+      const shopRes = await query('SELECT * FROM shops WHERE slug = $1 LIMIT 1', [req.params.slug]);
+      if (shopRes.rowCount === 0) {
         res.status(404).json({ error: 'Print shop not found.' });
         return;
       }
+      const shop = shopRes.rows[0];
+
       if (shop.account_status !== 'active') {
-        cleanupUploaded();
         res.status(403).json({ error: 'This shop is currently unavailable on Qrint.' });
         return;
       }
       if (!shop.is_open) {
-        cleanupUploaded();
         res.status(403).json({ error: 'This shop is currently closed and not accepting new orders.' });
         return;
       }
@@ -753,14 +936,12 @@ app.post(
       try {
         payload = JSON.parse(req.body.payload || '{}');
       } catch {
-        cleanupUploaded();
         res.status(400).json({ error: 'Invalid order payload.' });
         return;
       }
 
       const customerName = String(payload.customer_name || '').trim().slice(0, 80);
       if (!customerName) {
-        cleanupUploaded();
         res.status(400).json({ error: 'Customer name or nickname is required.' });
         return;
       }
@@ -768,13 +949,15 @@ app.post(
       const customerNote = String(payload.customer_note || '').trim().slice(0, 500);
       const specsList = Array.isArray(payload.items) ? payload.items : [];
       const rates = normalizeRates(shop.rates);
+      const orderId = uuidv4();
 
-      const computedItems = [];
+      // Validate all files & compute pricing before uploading to Supabase Storage
+      const preparedItems = [];
       for (let i = 0; i < uploadedFiles.length; i++) {
         const file = uploadedFiles[i];
         const rawSpec = specsList[i] || specsList[0] || {};
-        const pageCount = await detectPageCountServer(
-          file.path,
+        const pageCount = await detectPageCountFromBuffer(
+          file.buffer,
           file.mimetype,
           file.originalname,
           rawSpec.page_count
@@ -782,7 +965,6 @@ app.post(
 
         const rangeCheck = parsePageRange(rawSpec.page_range, pageCount);
         if (!rangeCheck.valid) {
-          cleanupUploaded();
           res.status(400).json({
             error: `Invalid page range for "${file.originalname}": ${rangeCheck.error}`,
           });
@@ -794,72 +976,81 @@ app.post(
           page_count: pageCount,
         });
 
-        computedItems.push({
+        preparedItems.push({
           id: uuidv4(),
+          position: i,
           file_name: file.originalname,
-          stored_name: file.filename,
           file_type: file.mimetype || 'application/octet-stream',
           file_size: file.size,
+          buffer: file.buffer,
+          stored_name: buildStorageObjectPath(shop.id, orderId, file.originalname),
           ...calc,
         });
       }
 
-      const totalPrice =
-        Math.round(computedItems.reduce((sum, it) => sum + it.item_price, 0) * 100) / 100;
-      const orderId = uuidv4();
-      const orderDate = getTodayDateString();
-      const tokenNumber = getNextTokenNumber(shop.id, orderDate);
-      const nowIso = new Date().toISOString();
-
-      db.prepare(
-        `INSERT INTO orders (
-          id, token_number, order_date, shop_id, customer_name, customer_pin, customer_note,
-          total_price, payment_status, order_status, files_deleted, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unpaid', 'pending', 0, ?, ?)`
-      ).run(
-        orderId,
-        tokenNumber,
-        orderDate,
-        shop.id,
-        customerName,
-        customerPin,
-        customerNote,
-        totalPrice,
-        nowIso,
-        nowIso
-      );
-
-      const insertItem = db.prepare(
-        `INSERT INTO order_items (
-          id, order_id, file_name, stored_name, file_url, file_type, file_size,
-          page_count, effective_pages, copies, color_mode, sides, flip_edge,
-          orientation, paper_size, page_range, item_price, file_deleted
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
-      );
-
-      for (const item of computedItems) {
-        insertItem.run(
-          item.id,
-          orderId,
-          item.file_name,
-          item.stored_name,
-          `/api/files/${item.id}`,
-          item.file_type,
-          item.file_size,
-          item.page_count,
-          item.effective_pages,
-          item.copies,
-          item.color_mode,
-          item.sides,
-          item.flip_edge,
-          item.orientation,
-          item.paper_size,
-          item.page_range,
-          item.item_price
-        );
+      // Upload files to private Supabase Storage bucket
+      for (const item of preparedItems) {
+        const uploadedPath = await uploadFileBuffer(item.stored_name, item.buffer, item.file_type);
+        uploadedObjectPaths.push(uploadedPath);
+        item.stored_name = uploadedPath;
       }
 
-      const fullOrder = serializeOrder(db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId));
+      const totalPrice =
+        Math.round(preparedItems.reduce((sum, it) => sum + it.item_price, 0) * 100) / 100;
+      const orderDate = getTodayDateString();
+
+      // Commit order and items atomically with advisory lock on daily token sequence
+      const { orderRow, itemRows } = await withTransaction(async (client) => {
+        const tokenNumber = await getNextTokenNumber(shop.id, orderDate, client);
+
+        const oRes = await query(
+          `INSERT INTO orders (
+            id, token_number, order_date, shop_id, customer_name, customer_pin, customer_note,
+            total_price, payment_status, order_status, files_deleted
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'unpaid', 'pending', FALSE)
+          RETURNING *`,
+          [orderId, tokenNumber, orderDate, shop.id, customerName, customerPin, customerNote, totalPrice],
+          client
+        );
+
+        const insertedItems = [];
+        for (const item of preparedItems) {
+          const iRes = await query(
+            `INSERT INTO order_items (
+              id, order_id, position, file_name, stored_name, file_url, file_type, file_size,
+              page_count, effective_pages, copies, color_mode, sides, flip_edge,
+              orientation, paper_size, page_range, item_price, file_deleted
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, FALSE)
+            RETURNING *`,
+            [
+              item.id,
+              orderId,
+              item.position,
+              item.file_name,
+              item.stored_name,
+              `/api/files/${item.id}`,
+              item.file_type,
+              item.file_size,
+              item.page_count,
+              item.effective_pages,
+              item.copies,
+              item.color_mode,
+              item.sides,
+              item.flip_edge,
+              item.orientation,
+              item.paper_size,
+              item.page_range,
+              item.item_price,
+            ],
+            client
+          );
+          insertedItems.push(iRes.rows[0]);
+        }
+
+        return { orderRow: oRes.rows[0], itemRows: insertedItems };
+      });
+
+      const fullOrder = await serializeOrder(orderRow, itemRows);
       io.to(`shop:${shop.id}`).emit('order:created', fullOrder);
 
       res.status(201).json({
@@ -869,305 +1060,374 @@ app.post(
         },
       });
     } catch (err) {
-      cleanupUploaded();
-      console.error('Order creation error:', err);
-      res.status(500).json({ error: 'Failed to submit print order. Please try again.' });
+      // Roll back any Supabase Storage objects already uploaded if the order fails
+      if (uploadedObjectPaths.length > 0) {
+        try {
+          await deleteStorageObjects(uploadedObjectPaths);
+        } catch (cleanupErr) {
+          console.error('Failed to roll back uploaded Supabase files:', cleanupErr.message);
+        }
+      }
+      throw err;
     }
-  }
+  })
 );
 
-app.get('/api/public/orders/:orderId', (req, res) => {
-  const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.orderId);
-  if (!orderRow) {
-    res.status(404).json({ error: 'Order not found.' });
-    return;
-  }
-  const shopRow = db.prepare('SELECT * FROM shops WHERE id = ?').get(orderRow.shop_id);
-  const serialized = serializeOrder(orderRow);
-  // Strip private owner file paths from public order tracking payload
-  const publicItems = serialized.items.map(({ file_url: _u, ...rest }) => rest);
+app.get(
+  '/api/public/orders/:orderId',
+  asyncHandler(async (req, res) => {
+    const orderRes = await query('SELECT * FROM orders WHERE id = $1 LIMIT 1', [req.params.orderId]);
+    if (orderRes.rowCount === 0) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const orderRow = orderRes.rows[0];
+    const shopRes = await query('SELECT * FROM shops WHERE id = $1 LIMIT 1', [orderRow.shop_id]);
+    const serialized = await serializeOrder(orderRow);
+    const publicItems = serialized.items.map(({ file_url: _u, ...rest }) => rest);
 
-  res.json({
-    order: {
-      ...serialized,
-      items: publicItems,
-      shop: serializeShop(shopRow, false),
-    },
-  });
-});
+    res.json({
+      order: {
+        ...serialized,
+        items: publicItems,
+        shop: serializeShop(shopRes.rows[0] || null, false),
+      },
+    });
+  })
+);
 
 // -------------------- Super Admin Routes (RBAC: super_admin) --------------------
-app.get('/api/admin/overview', requireAdmin, (_req, res) => {
-  const todayStr = getTodayDateString();
-  const shopCounts = db
-    .prepare(
+app.get(
+  '/api/admin/overview',
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    const todayStr = getTodayDateString();
+
+    const shopCountsRes = await query(
       `SELECT
-         COUNT(*) as total,
-         SUM(CASE WHEN account_status = 'active' THEN 1 ELSE 0 END) as active,
-         SUM(CASE WHEN account_status = 'pending' THEN 1 ELSE 0 END) as pending,
-         SUM(CASE WHEN account_status = 'suspended' THEN 1 ELSE 0 END) as suspended
+         COUNT(*)::int AS total,
+         COUNT(*) FILTER (WHERE account_status = 'active')::int AS active,
+         COUNT(*) FILTER (WHERE account_status = 'pending')::int AS pending,
+         COUNT(*) FILTER (WHERE account_status = 'suspended')::int AS suspended
        FROM shops`
-    )
-    .get();
+    );
 
-  const orderCounts = db
-    .prepare(
+    const orderCountsRes = await query(
       `SELECT
-         COUNT(*) as all_time,
-         SUM(CASE WHEN order_date = ? THEN 1 ELSE 0 END) as today,
-         SUM(CASE WHEN order_status = 'completed' THEN total_price ELSE 0 END) as gmv_completed
-       FROM orders`
-    )
-    .get(todayStr);
+         COUNT(*)::int AS all_time,
+         COUNT(*) FILTER (WHERE order_date = $1)::int AS today,
+         COALESCE(SUM(total_price) FILTER (WHERE order_status = 'completed'), 0) AS gmv_completed
+       FROM orders`,
+      [todayStr]
+    );
 
-  const pagesRow = db
-    .prepare(
-      `SELECT COALESCE(SUM(oi.effective_pages * oi.copies), 0) as total_pages
+    const pagesRes = await query(
+      `SELECT COALESCE(SUM(oi.effective_pages * oi.copies), 0)::bigint AS total_pages
        FROM order_items oi
        JOIN orders o ON o.id = oi.order_id
        WHERE o.order_status = 'completed'`
-    )
-    .get();
+    );
 
-  const maintenance = getMaintenanceSnapshot();
+    const maintenance = await getMaintenanceSnapshot();
 
-  const recentShops = db
-    .prepare(
-      `SELECT s.*, u.owner_name, u.email as owner_email,
-              (SELECT COUNT(*) FROM orders o WHERE o.shop_id = s.id) as total_orders
+    const recentShopsRes = await query(
+      `SELECT s.*, u.owner_name, u.email AS owner_email,
+              (SELECT COUNT(*)::int FROM orders o WHERE o.shop_id = s.id) AS total_orders
        FROM shops s
        JOIN users u ON u.id = s.owner_id
        ORDER BY s.created_at DESC
        LIMIT 5`
-    )
-    .all()
-    .map((r) => ({
-      ...serializeShop(r, true),
-      owner_name: r.owner_name,
-      owner_email: r.owner_email,
-      total_orders: Number(r.total_orders || 0),
-    }));
+    );
 
-  const recentOrders = db
-    .prepare(
+    const recentOrdersRes = await query(
       `SELECT o.*, s.shop_name, s.currency
        FROM orders o
        JOIN shops s ON s.id = o.shop_id
        ORDER BY o.created_at DESC
        LIMIT 6`
-    )
-    .all()
-    .map((r) => ({
-      id: r.id,
-      token_label: `#Q-${r.token_number}`,
-      shop_name: r.shop_name,
-      currency: r.currency || '₹',
-      customer_name: r.customer_name,
-      total_price: Number(r.total_price || 0),
-      order_status: r.order_status,
-      payment_status: r.payment_status,
-      created_at: r.created_at,
-    }));
-
-  res.json({
-    kpis: {
-      total_shops: Number(shopCounts.total || 0),
-      active_shops: Number(shopCounts.active || 0),
-      pending_shops: Number(shopCounts.pending || 0),
-      suspended_shops: Number(shopCounts.suspended || 0),
-      orders_today: Number(orderCounts.today || 0),
-      orders_all_time: Number(orderCounts.all_time || 0),
-      pages_printed: Number(pagesRow.total_pages || 0),
-      platform_gmv: Math.round(Number(orderCounts.gmv_completed || 0) * 100) / 100,
-      ...maintenance.summary,
-    },
-    recent_shops: recentShops,
-    recent_orders: recentOrders,
-  });
-});
-
-app.get('/api/admin/shops', requireAdmin, (req, res) => {
-  const statusFilter = String(req.query.status || '').trim();
-  const search = String(req.query.search || '').trim().toLowerCase();
-
-  let rows = db
-    .prepare(
-      `SELECT s.*, u.owner_name, u.email as owner_email,
-              (SELECT COUNT(*) FROM orders o WHERE o.shop_id = s.id) as total_orders,
-              (SELECT COUNT(*) FROM orders o WHERE o.shop_id = s.id AND o.order_status = 'completed') as completed_orders,
-              (SELECT COALESCE(SUM(o.total_price), 0) FROM orders o WHERE o.shop_id = s.id AND o.order_status = 'completed') as gmv_completed,
-              (SELECT COUNT(*) FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.shop_id = s.id AND oi.file_deleted = 0) as active_files
-       FROM shops s
-       JOIN users u ON u.id = s.owner_id
-       ORDER BY s.created_at DESC`
-    )
-    .all();
-
-  if (['pending', 'active', 'suspended'].includes(statusFilter)) {
-    rows = rows.filter((r) => r.account_status === statusFilter);
-  }
-  if (search) {
-    rows = rows.filter(
-      (r) =>
-        r.shop_name.toLowerCase().includes(search) ||
-        r.owner_name.toLowerCase().includes(search) ||
-        r.owner_email.toLowerCase().includes(search) ||
-        String(r.location || '').toLowerCase().includes(search) ||
-        r.slug.toLowerCase().includes(search)
     );
-  }
 
-  const shops = rows.map((r) => ({
-    ...serializeShop(r, true),
-    owner_name: r.owner_name,
-    owner_email: r.owner_email,
-    total_orders: Number(r.total_orders || 0),
-    completed_orders: Number(r.completed_orders || 0),
-    gmv_completed: Math.round(Number(r.gmv_completed || 0) * 100) / 100,
-    active_files: Number(r.active_files || 0),
-  }));
+    const shopCounts = shopCountsRes.rows[0];
+    const orderCounts = orderCountsRes.rows[0];
 
-  res.json({ shops });
-});
+    res.json({
+      kpis: {
+        total_shops: Number(shopCounts.total || 0),
+        active_shops: Number(shopCounts.active || 0),
+        pending_shops: Number(shopCounts.pending || 0),
+        suspended_shops: Number(shopCounts.suspended || 0),
+        orders_today: Number(orderCounts.today || 0),
+        orders_all_time: Number(orderCounts.all_time || 0),
+        pages_printed: Number(pagesRes.rows[0]?.total_pages || 0),
+        platform_gmv: Math.round(Number(orderCounts.gmv_completed || 0) * 100) / 100,
+        ...maintenance.summary,
+      },
+      recent_shops: recentShopsRes.rows.map((r) => ({
+        ...serializeShop(r, true),
+        owner_name: r.owner_name,
+        owner_email: r.owner_email,
+        total_orders: Number(r.total_orders || 0),
+      })),
+      recent_orders: recentOrdersRes.rows.map((r) => ({
+        id: r.id,
+        token_label: `#Q-${r.token_number}`,
+        shop_name: r.shop_name,
+        currency: r.currency || '₹',
+        customer_name: r.customer_name,
+        total_price: Number(r.total_price || 0),
+        order_status: r.order_status,
+        payment_status: r.payment_status,
+        created_at: new Date(r.created_at).toISOString(),
+      })),
+    });
+  })
+);
 
-app.patch('/api/admin/shops/:shopId', requireAdmin, (req, res) => {
-  const shop = db.prepare('SELECT * FROM shops WHERE id = ?').get(req.params.shopId);
-  if (!shop) {
-    res.status(404).json({ error: 'Shop not found.' });
-    return;
-  }
+app.get(
+  '/api/admin/shops',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const statusFilter = String(req.query.status || '').trim();
+    const search = String(req.query.search || '').trim();
+    const conditions = [];
+    const params = [];
 
-  const { account_status, is_open } = req.body || {};
-  const nextStatus = ['pending', 'active', 'suspended'].includes(account_status)
-    ? account_status
-    : shop.account_status;
-  let nextIsOpen = is_open !== undefined ? (is_open ? 1 : 0) : shop.is_open;
-  if (nextStatus !== 'active') {
-    nextIsOpen = 0; // Automatically close storefront when pending or suspended
-  }
-
-  db.prepare('UPDATE shops SET account_status = ?, is_open = ? WHERE id = ?').run(
-    nextStatus,
-    nextIsOpen,
-    shop.id
-  );
-
-  const updated = db
-    .prepare(
-      `SELECT s.*, u.owner_name, u.email as owner_email,
-              (SELECT COUNT(*) FROM orders o WHERE o.shop_id = s.id) as total_orders,
-              (SELECT COUNT(*) FROM orders o WHERE o.shop_id = s.id AND o.order_status = 'completed') as completed_orders,
-              (SELECT COALESCE(SUM(o.total_price), 0) FROM orders o WHERE o.shop_id = s.id AND o.order_status = 'completed') as gmv_completed,
-              (SELECT COUNT(*) FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.shop_id = s.id AND oi.file_deleted = 0) as active_files
-       FROM shops s
-       JOIN users u ON u.id = s.owner_id
-       WHERE s.id = ?`
-    )
-    .get(shop.id);
-
-  io.to(`shop:${shop.id}`).emit('shop:updated', serializeShop(updated, true));
-  io.to(`public:${shop.slug}`).emit('shop:updated', serializeShop(updated, false));
-
-  res.json({
-    shop: {
-      ...serializeShop(updated, true),
-      owner_name: updated.owner_name,
-      owner_email: updated.owner_email,
-      total_orders: Number(updated.total_orders || 0),
-      completed_orders: Number(updated.completed_orders || 0),
-      gmv_completed: Math.round(Number(updated.gmv_completed || 0) * 100) / 100,
-      active_files: Number(updated.active_files || 0),
-    },
-  });
-});
-
-app.delete('/api/admin/shops/:shopId', requireAdmin, (req, res) => {
-  const shop = db.prepare('SELECT * FROM shops WHERE id = ?').get(req.params.shopId);
-  if (!shop) {
-    res.status(404).json({ error: 'Shop not found.' });
-    return;
-  }
-
-  const owner = db.prepare('SELECT id, role FROM users WHERE id = ?').get(shop.owner_id);
-  if (owner && owner.role === 'super_admin') {
-    res.status(400).json({ error: 'Cannot delete a Super Admin account.' });
-    return;
-  }
-
-  // Delete all uploaded files belonging to this shop's orders
-  const orders = db.prepare('SELECT id FROM orders WHERE shop_id = ?').all(shop.id);
-  for (const o of orders) {
-    deleteOrderFiles(o.id);
-  }
-
-  // Delete shop & cascade orders/order_items, then delete owner user
-  db.prepare('DELETE FROM shops WHERE id = ?').run(shop.id);
-  if (owner) {
-    db.prepare('DELETE FROM users WHERE id = ?').run(owner.id);
-  }
-
-  res.json({ deleted: true, shopId: shop.id });
-});
-
-app.get('/api/admin/maintenance', requireAdmin, (_req, res) => {
-  res.json(getMaintenanceSnapshot());
-});
-
-app.post('/api/admin/maintenance/purge', requireAdmin, (_req, res) => {
-  const snapshot = getMaintenanceSnapshot();
-  let purgedExpiredCount = 0;
-  let purgedOrphanedCount = 0;
-  let reclaimedBytes = 0;
-  const affectedOrders = new Set();
-
-  for (const item of snapshot.expired_files) {
-    const row = db.prepare('SELECT id, order_id, stored_name FROM order_items WHERE id = ?').get(item.item_id);
-    if (row) {
-      if (row.stored_name && !isStoredFileReferencedElsewhere(row.stored_name, row.id)) {
-        safeUnlinkStoredFile(row.stored_name);
-      }
-      db.prepare('UPDATE order_items SET file_deleted = 1, file_url = NULL WHERE id = ?').run(row.id);
-      purgedExpiredCount += 1;
-      reclaimedBytes += item.file_size;
-      affectedOrders.add(row.order_id);
+    if (['pending', 'active', 'suspended'].includes(statusFilter)) {
+      params.push(statusFilter);
+      conditions.push(`s.account_status = $${params.length}`);
     }
-  }
-
-  // Update parent orders if all their files are now deleted
-  for (const orderId of affectedOrders) {
-    const remaining = db
-      .prepare('SELECT COUNT(*) as cnt FROM order_items WHERE order_id = ? AND file_deleted = 0')
-      .get(orderId);
-    if (remaining && Number(remaining.cnt) === 0) {
-      db.prepare('UPDATE orders SET files_deleted = 1, updated_at = ? WHERE id = ?').run(
-        new Date().toISOString(),
-        orderId
+    if (search) {
+      params.push(`%${search}%`);
+      const idx = params.length;
+      conditions.push(
+        `(s.shop_name ILIKE $${idx} OR u.owner_name ILIKE $${idx} OR u.email ILIKE $${idx} OR s.location ILIKE $${idx} OR s.slug ILIKE $${idx})`
       );
     }
-    const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
-    if (orderRow) {
-      const serialized = serializeOrder(orderRow);
-      io.to(`shop:${orderRow.shop_id}`).emit('order:updated', serialized);
-      io.to(`order:${orderId}`).emit('order:updated', toPublicOrder(serialized));
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const shopsRes = await query(
+      `SELECT s.*, u.owner_name, u.email AS owner_email,
+              (SELECT COUNT(*)::int FROM orders o WHERE o.shop_id = s.id) AS total_orders,
+              (SELECT COUNT(*)::int FROM orders o WHERE o.shop_id = s.id AND o.order_status = 'completed') AS completed_orders,
+              (SELECT COALESCE(SUM(o.total_price), 0) FROM orders o WHERE o.shop_id = s.id AND o.order_status = 'completed') AS gmv_completed,
+              (SELECT COUNT(*)::int FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.shop_id = s.id AND oi.file_deleted = FALSE) AS active_files
+       FROM shops s
+       JOIN users u ON u.id = s.owner_id
+       ${whereClause}
+       ORDER BY s.created_at DESC`,
+      params
+    );
+
+    const shops = shopsRes.rows.map((r) => ({
+      ...serializeShop(r, true),
+      owner_name: r.owner_name,
+      owner_email: r.owner_email,
+      total_orders: Number(r.total_orders || 0),
+      completed_orders: Number(r.completed_orders || 0),
+      gmv_completed: Math.round(Number(r.gmv_completed || 0) * 100) / 100,
+      active_files: Number(r.active_files || 0),
+    }));
+
+    res.json({ shops });
+  })
+);
+
+app.patch(
+  '/api/admin/shops/:shopId',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const shopRes = await query('SELECT * FROM shops WHERE id = $1 LIMIT 1', [req.params.shopId]);
+    if (shopRes.rowCount === 0) {
+      res.status(404).json({ error: 'Shop not found.' });
+      return;
     }
-  }
 
-  // Remove orphaned disk files
-  for (const orphan of snapshot.orphaned_files) {
-    safeUnlinkStoredFile(orphan.stored_name);
-    purgedOrphanedCount += 1;
-    reclaimedBytes += orphan.file_size;
-  }
+    const shop = shopRes.rows[0];
+    const { account_status, is_open } = req.body || {};
+    const nextStatus = ['pending', 'active', 'suspended'].includes(account_status)
+      ? account_status
+      : shop.account_status;
+    let nextIsOpen = is_open !== undefined ? Boolean(is_open) : Boolean(shop.is_open);
+    if (nextStatus !== 'active') {
+      nextIsOpen = false;
+    }
 
-  res.json({
-    purged_expired_count: purgedExpiredCount,
-    purged_orphaned_count: purgedOrphanedCount,
-    reclaimed_bytes: reclaimedBytes,
-    maintenance: getMaintenanceSnapshot(),
-  });
-});
+    await query('UPDATE shops SET account_status = $1, is_open = $2 WHERE id = $3', [
+      nextStatus,
+      nextIsOpen,
+      shop.id,
+    ]);
 
-// Serve built frontend in production
+    const updatedRes = await query(
+      `SELECT s.*, u.owner_name, u.email AS owner_email,
+              (SELECT COUNT(*)::int FROM orders o WHERE o.shop_id = s.id) AS total_orders,
+              (SELECT COUNT(*)::int FROM orders o WHERE o.shop_id = s.id AND o.order_status = 'completed') AS completed_orders,
+              (SELECT COALESCE(SUM(o.total_price), 0) FROM orders o WHERE o.shop_id = s.id AND o.order_status = 'completed') AS gmv_completed,
+              (SELECT COUNT(*)::int FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.shop_id = s.id AND oi.file_deleted = FALSE) AS active_files
+       FROM shops s
+       JOIN users u ON u.id = s.owner_id
+       WHERE s.id = $1`,
+      [shop.id]
+    );
+
+    const updated = updatedRes.rows[0];
+    io.to(`shop:${shop.id}`).emit('shop:updated', serializeShop(updated, true));
+    io.to(`public:${shop.slug}`).emit('shop:updated', serializeShop(updated, false));
+
+    res.json({
+      shop: {
+        ...serializeShop(updated, true),
+        owner_name: updated.owner_name,
+        owner_email: updated.owner_email,
+        total_orders: Number(updated.total_orders || 0),
+        completed_orders: Number(updated.completed_orders || 0),
+        gmv_completed: Math.round(Number(updated.gmv_completed || 0) * 100) / 100,
+        active_files: Number(updated.active_files || 0),
+      },
+    });
+  })
+);
+
+app.delete(
+  '/api/admin/shops/:shopId',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const { shopId, pathsToDelete } = await withTransaction(async (client) => {
+      const shopRes = await query('SELECT * FROM shops WHERE id = $1 LIMIT 1', [req.params.shopId], client);
+      if (shopRes.rowCount === 0) {
+        const err = new Error('Shop not found.');
+        err.status = 404;
+        throw err;
+      }
+      const shop = shopRes.rows[0];
+
+      const ownerRes = await query('SELECT id, role FROM users WHERE id = $1 LIMIT 1', [shop.owner_id], client);
+      const owner = ownerRes.rows[0];
+      if (owner && owner.role === 'super_admin') {
+        const err = new Error('Cannot delete a Super Admin account.');
+        err.status = 400;
+        throw err;
+      }
+
+      const filesRes = await query(
+        `SELECT DISTINCT oi.stored_name
+         FROM order_items oi
+         JOIN orders o ON o.id = oi.order_id
+         WHERE o.shop_id = $1 AND oi.file_deleted = FALSE AND oi.stored_name IS NOT NULL`,
+        [shop.id],
+        client
+      );
+      const keys = filesRes.rows.map((r) => r.stored_name);
+
+      await query('DELETE FROM shops WHERE id = $1', [shop.id], client);
+      if (owner) {
+        await query('DELETE FROM users WHERE id = $1', [owner.id], client);
+      }
+
+      return { shopId: shop.id, pathsToDelete: keys };
+    });
+
+    if (pathsToDelete.length > 0 && isStorageConfigured()) {
+      try {
+        await deleteStorageObjects(pathsToDelete);
+      } catch (storageErr) {
+        console.error(`Failed to delete storage objects for removed shop ${shopId}:`, storageErr.message);
+      }
+    }
+
+    res.json({ deleted: true, shopId });
+  })
+);
+
+app.get(
+  '/api/admin/maintenance',
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    const snapshot = await getMaintenanceSnapshot();
+    res.json(snapshot);
+  })
+);
+
+app.post(
+  '/api/admin/maintenance/purge',
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    const snapshot = await getMaintenanceSnapshot();
+    const expiredItemIds = snapshot.expired_files.map((f) => f.item_id);
+    const affectedOrderIds = [...new Set(snapshot.expired_files.map((f) => f.order_id))];
+    const pathsToDelete = new Set(snapshot.orphaned_files.map((o) => o.stored_name));
+
+    let purgedExpiredCount = 0;
+    let reclaimedBytes = snapshot.orphaned_files.reduce((sum, o) => sum + o.file_size, 0);
+
+    await withTransaction(async (client) => {
+      if (expiredItemIds.length > 0) {
+        const itemsRes = await query(
+          'SELECT id, stored_name, file_size FROM order_items WHERE id = ANY($1::text[]) AND file_deleted = FALSE',
+          [expiredItemIds],
+          client
+        );
+
+        for (const item of itemsRes.rows) {
+          await query(
+            'UPDATE order_items SET file_deleted = TRUE, file_url = NULL WHERE id = $1',
+            [item.id],
+            client
+          );
+          if (item.stored_name) {
+            const refRes = await query(
+              'SELECT 1 FROM order_items WHERE stored_name = $1 AND file_deleted = FALSE LIMIT 1',
+              [item.stored_name],
+              client
+            );
+            if (refRes.rowCount === 0) {
+              pathsToDelete.add(item.stored_name);
+            }
+          }
+          purgedExpiredCount += 1;
+          reclaimedBytes += Number(item.file_size || 0);
+        }
+      }
+
+      for (const orderId of affectedOrderIds) {
+        const remainingRes = await query(
+          'SELECT COUNT(*)::int AS cnt FROM order_items WHERE order_id = $1 AND file_deleted = FALSE',
+          [orderId],
+          client
+        );
+        if (Number(remainingRes.rows[0]?.cnt || 0) === 0) {
+          await query('UPDATE orders SET files_deleted = TRUE, updated_at = NOW() WHERE id = $1', [orderId], client);
+        }
+      }
+    });
+
+    const purgedOrphanedCount = snapshot.orphaned_files.length;
+    if (pathsToDelete.size > 0) {
+      await deleteStorageObjects([...pathsToDelete]);
+    }
+
+    if (affectedOrderIds.length > 0) {
+      const updatedRows = await query('SELECT * FROM orders WHERE id = ANY($1::text[])', [
+        affectedOrderIds,
+      ]);
+      const serialized = await serializeOrdersBatch(updatedRows.rows);
+      for (const order of serialized) {
+        io.to(`shop:${order.shop_id}`).emit('order:updated', order);
+        io.to(`order:${order.id}`).emit('order:updated', toPublicOrder(order));
+      }
+    }
+
+    const updatedSnapshot = await getMaintenanceSnapshot();
+    res.json({
+      purged_expired_count: purgedExpiredCount,
+      purged_orphaned_count: purgedOrphanedCount,
+      reclaimed_bytes: reclaimedBytes,
+      maintenance: updatedSnapshot,
+    });
+  })
+);
+
+// Serve built frontend only if present (supports optional single-service hosting or local prod preview)
 if (fs.existsSync(DIST_DIR)) {
   app.use(express.static(DIST_DIR));
   app.get('*', (req, res, next) => {
@@ -1179,6 +1439,52 @@ if (fs.existsSync(DIST_DIR)) {
   });
 }
 
-server.listen(PORT, () => {
-  console.log(`Qrint server listening on http://localhost:${PORT}`);
+// 404 handler for unknown API routes
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+// Global error handler
+app.use((err, _req, res, _next) => {
+  const status = Number(err.status || err.statusCode || 500);
+  if (status >= 500) {
+    console.error('Server error:', err);
+  }
+  const message =
+    status >= 500 && IS_PRODUCTION ? 'Internal server error. Please try again.' : err.message || 'Server error';
+  res.status(status).json({ error: message });
+});
+
+// Startup sequence
+async function start() {
+  await runSchemaMigration();
+
+  // Periodic automatic 24-hour file cleanup every 6 hours
+  const cleanupTimer = setInterval(() => {
+    void runAutoCleanup24h();
+  }, 6 * 60 * 60 * 1000);
+  cleanupTimer.unref?.();
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Qrint API listening on port ${PORT} (env: ${process.env.NODE_ENV || 'development'})`);
+  });
+
+  const shutdown = (signal) => {
+    console.log(`Received ${signal}. Shutting down gracefully...`);
+    clearInterval(cleanupTimer);
+    io.close(() => {
+      server.close(async () => {
+        await closePool();
+        process.exit(0);
+      });
+    });
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+start().catch((err) => {
+  console.error('Failed to start Qrint server:', err);
+  process.exit(1);
 });

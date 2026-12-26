@@ -5,8 +5,6 @@ server/data/*.db-*
 server/uploads/*
 !server/uploads/.gitkeep
 .env
-.env.local
-*.log
-
 .env.*
 !.env.example
+*.log

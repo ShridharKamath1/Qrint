@@ -4,16 +4,21 @@
   "version": "1.0.0",
   "type": "module",
   "description": "Qrint - QR-Based Print Shop Management System",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "dev": "concurrently -k -n server,client -c blue,magenta \"node --watch server/index.mjs\" \"vite\"",
     "dev:server": "node --watch server/index.mjs",
     "dev:client": "vite",
     "build": "vite build",
     "start": "node server/index.mjs",
+    "db:migrate": "node server/migrate.mjs",
     "seed:admin": "node server/seed-admin.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.121.0",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
@@ -22,6 +27,7 @@
     "lucide-react": "^0.475.0",
     "multer": "^1.4.5-lts.1",
     "pdf-lib": "^1.17.1",
+    "pg": "^8.23.1",
     "qrcode.react": "^4.2.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

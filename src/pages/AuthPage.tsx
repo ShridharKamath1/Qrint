@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Loader2, Shield, ShieldCheck, Sparkles, Store } from 'lucide-react';
+import { ArrowLeft, Loader2, ShieldCheck, Store } from 'lucide-react';
 import { QrintLogo } from '../components/QrintLogo';
 import { useAuth } from '../lib/auth';
 
@@ -33,21 +33,6 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
     }
   };
 
-  const handleQuickLogin = async (demoEmail: string, demoPassword: string) => {
-    setError('');
-    setEmail(demoEmail);
-    setPassword(demoPassword);
-    setSubmitting(true);
-    try {
-      const authedUser = await login(demoEmail, demoPassword);
-      navigate(authedUser.role === 'super_admin' ? '/admin' : '/dashboard', { replace: true });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Demo login failed');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
       <div className="flex items-center justify-between px-4 py-4 sm:px-8 max-w-5xl mx-auto w-full">
@@ -75,29 +60,6 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
                 : 'Manage incoming print jobs, pricing rules, and your shop QR code.'}
             </p>
           </div>
-
-          {!isSignup && (
-            <div className="mb-5 space-y-2">
-              <button
-                type="button"
-                onClick={() => void handleQuickLogin('owner@qrint.demo', 'qrint1234')}
-                disabled={submitting}
-                className="flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-sm font-semibold text-indigo-700 hover:bg-indigo-100 transition disabled:opacity-60"
-              >
-                <Sparkles className="h-4 w-4" />
-                Try Demo Shop (Campus Express Xerox)
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleQuickLogin('admin@qrint.demo', 'admin1234')}
-                disabled={submitting}
-                className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 transition disabled:opacity-60"
-              >
-                <Shield className="h-3.5 w-3.5 text-indigo-400" />
-                Try Super Admin Console
-              </button>
-            </div>
-          )}
 
           {error && (
             <div className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm font-medium text-rose-700">
