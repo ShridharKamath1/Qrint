@@ -21,9 +21,10 @@ export function normalizeRates(raw) {
   }
   const src = obj && typeof obj === 'object' ? obj : {};
   const mult = src.size_multipliers && typeof src.size_multipliers === 'object' ? src.size_multipliers : {};
-  const posNum = (v, fallback) => {
+  const posNum = (v, fallback, max = 100000) => {
     const n = Number(v);
-    return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : fallback;
+    if (!Number.isFinite(n) || n < 0) return fallback;
+    return Math.min(max, Math.round(n * 100) / 100);
   };
   return {
     bw_single: posNum(src.bw_single, DEFAULT_RATES.bw_single),
@@ -31,9 +32,9 @@ export function normalizeRates(raw) {
     color_single: posNum(src.color_single, DEFAULT_RATES.color_single),
     color_double: posNum(src.color_double, DEFAULT_RATES.color_double),
     size_multipliers: {
-      A4: Math.max(0.1, posNum(mult.A4, DEFAULT_RATES.size_multipliers.A4)),
-      Legal: Math.max(0.1, posNum(mult.Legal, DEFAULT_RATES.size_multipliers.Legal)),
-      A3: Math.max(0.1, posNum(mult.A3, DEFAULT_RATES.size_multipliers.A3)),
+      A4: Math.max(0.1, posNum(mult.A4, DEFAULT_RATES.size_multipliers.A4, 100)),
+      Legal: Math.max(0.1, posNum(mult.Legal, DEFAULT_RATES.size_multipliers.Legal, 100)),
+      A3: Math.max(0.1, posNum(mult.A3, DEFAULT_RATES.size_multipliers.A3, 100)),
     },
   };
 }
@@ -43,7 +44,7 @@ export function normalizeRates(raw) {
  * Returns { valid, pages, count, normalized, error }
  */
 export function parsePageRange(rangeInput, pageCount) {
-  const maxPages = Math.max(1, Math.floor(Number(pageCount) || 1));
+  const maxPages = Math.max(1, Math.min(5000, Math.floor(Number(pageCount) || 1)));
   const raw = String(rangeInput ?? '').trim();
 
   if (!raw || raw.toLowerCase() === 'all' || raw.toLowerCase() === 'all pages') {
@@ -55,11 +56,28 @@ export function parsePageRange(rangeInput, pageCount) {
     };
   }
 
+  if (raw.length > 500) {
+    return {
+      valid: false,
+      count: 0,
+      normalized: raw.slice(0, 60),
+      error: 'Page range input is too long.',
+    };
+  }
+
   const selected = new Set();
   const tokens = raw.split(',').map((t) => t.trim()).filter(Boolean);
 
   if (tokens.length === 0) {
     return { valid: true, count: maxPages, normalized: 'All', error: null };
+  }
+  if (tokens.length > 100) {
+    return {
+      valid: false,
+      count: 0,
+      normalized: raw.slice(0, 60),
+      error: 'Too many page range entries (max 100).',
+    };
   }
 
   for (const token of tokens) {

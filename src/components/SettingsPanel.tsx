@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { Check, Loader2, Lock, Save } from 'lucide-react';
+import { Check, KeyRound, Loader2, Lock, Save } from 'lucide-react';
 import type { Shop, User } from '../types';
-import { apiRequest } from '../lib/api';
+import { apiRequest, setStoredToken } from '../lib/api';
 
 export function SettingsPanel({
   user,
@@ -21,6 +21,13 @@ export function SettingsPanel({
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState('');
+
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [pwSaving, setPwSaving] = useState(false);
+  const [pwSaved, setPwSaved] = useState(false);
+  const [pwError, setPwError] = useState('');
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -51,8 +58,40 @@ export function SettingsPanel({
     }
   };
 
+  const handlePasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwError('');
+    setPwSaved(false);
+    if (newPassword !== confirmPassword) {
+      setPwError('New passwords do not match.');
+      return;
+    }
+    setPwSaving(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; token: string }>('/api/auth/change-password', {
+        method: 'POST',
+        auth: true,
+        body: JSON.stringify({
+          current_password: currentPassword,
+          new_password: newPassword,
+        }),
+      });
+      setStoredToken(res.token);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setPwSaved(true);
+      setTimeout(() => setPwSaved(false), 3000);
+    } catch (err) {
+      setPwError(err instanceof Error ? err.message : 'Failed to update password');
+    } finally {
+      setPwSaving(false);
+    }
+  };
+
   return (
-    <form onSubmit={handleSave} className="max-w-2xl rounded-2xl border border-slate-200 bg-white p-6 space-y-5">
+    <div className="max-w-2xl space-y-6">
+    <form onSubmit={handleSave} className="rounded-2xl border border-slate-200 bg-white p-6 space-y-5">
       <div>
         <h2 className="text-lg font-bold text-slate-900">Shop Profile &amp; Settings</h2>
         <p className="text-sm text-slate-500">Manage how your shop appears when customers scan your QR code.</p>
@@ -92,6 +131,7 @@ export function SettingsPanel({
           <input
             required
             type="text"
+            maxLength={100}
             value={shopName}
             onChange={(e) => setShopName(e.target.value)}
             className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
@@ -102,6 +142,7 @@ export function SettingsPanel({
           <input
             required
             type="text"
+            maxLength={80}
             value={ownerName}
             onChange={(e) => setOwnerName(e.target.value)}
             className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
@@ -113,6 +154,7 @@ export function SettingsPanel({
         <label className="block text-xs font-semibold text-slate-700 mb-1">Location / Address</label>
         <input
           type="text"
+          maxLength={180}
           value={location}
           onChange={(e) => setLocation(e.target.value)}
           placeholder="Shop number, building, landmark"
@@ -128,6 +170,7 @@ export function SettingsPanel({
           </span>
           <input
             type="text"
+            maxLength={48}
             value={slug}
             onChange={(e) => setSlug(e.target.value)}
             className="w-full px-3 py-2.5 font-mono text-sm focus:outline-none"
@@ -145,6 +188,7 @@ export function SettingsPanel({
         <input
           required
           type="email"
+          maxLength={254}
           value={contactEmail}
           onChange={(e) => setContactEmail(e.target.value)}
           className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
@@ -165,5 +209,82 @@ export function SettingsPanel({
         </button>
       </div>
     </form>
+
+    <form onSubmit={handlePasswordChange} className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+      <div className="flex items-center gap-2">
+        <KeyRound className="h-4 w-4 text-indigo-600" />
+        <div>
+          <h3 className="text-base font-bold text-slate-900">Security &amp; Password</h3>
+          <p className="text-xs text-slate-500">Changing your password signs out all other active sessions.</p>
+        </div>
+      </div>
+
+      {pwError && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-700">
+          {pwError}
+        </div>
+      )}
+      {pwSaved && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm text-emerald-700">
+          Password updated and other sessions revoked.
+        </div>
+      )}
+
+      <div>
+        <label className="block text-xs font-semibold text-slate-700 mb-1">Current Password *</label>
+        <input
+          required
+          type="password"
+          autoComplete="current-password"
+          maxLength={72}
+          value={currentPassword}
+          onChange={(e) => setCurrentPassword(e.target.value)}
+          className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+        />
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-2">
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1">New Password *</label>
+          <input
+            required
+            type="password"
+            autoComplete="new-password"
+            minLength={8}
+            maxLength={72}
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            placeholder="At least 8 characters"
+            className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+          />
+        </div>
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1">Confirm New Password *</label>
+          <input
+            required
+            type="password"
+            autoComplete="new-password"
+            minLength={8}
+            maxLength={72}
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+            placeholder="Repeat new password"
+            className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+          />
+        </div>
+      </div>
+
+      <div className="pt-1 flex justify-end">
+        <button
+          type="submit"
+          disabled={pwSaving}
+          className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 transition disabled:opacity-60"
+        >
+          {pwSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+          Update Password
+        </button>
+      </div>
+    </form>
+    </div>
   );
 }

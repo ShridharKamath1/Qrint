@@ -75,6 +75,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
                   <input
                     required
                     type="text"
+                    maxLength={100}
                     value={shopName}
                     onChange={(e) => setShopName(e.target.value)}
                     placeholder="e.g. Metro Digital Prints"
@@ -86,6 +87,8 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
                   <input
                     required
                     type="text"
+                    autoComplete="name"
+                    maxLength={80}
                     value={ownerName}
                     onChange={(e) => setOwnerName(e.target.value)}
                     placeholder="e.g. Priya Sharma"
@@ -96,6 +99,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Location / Address</label>
                   <input
                     type="text"
+                    maxLength={180}
                     value={location}
                     onChange={(e) => setLocation(e.target.value)}
                     placeholder="e.g. Shop 8, Main Market Road"
@@ -112,6 +116,8 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
               <input
                 required
                 type="email"
+                autoComplete="email"
+                maxLength={254}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@yourshop.com"
@@ -124,10 +130,12 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
               <input
                 required
                 type="password"
-                minLength={6}
+                autoComplete={isSignup ? 'new-password' : 'current-password'}
+                minLength={isSignup ? 8 : 1}
+                maxLength={72}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder={isSignup ? 'At least 6 characters' : 'Enter your password'}
+                placeholder={isSignup ? 'At least 8 characters' : 'Enter your password'}
                 className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
               />
             </div>

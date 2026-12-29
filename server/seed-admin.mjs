@@ -10,7 +10,7 @@ async function main() {
     throw new Error('SUPER_ADMIN_EMAIL environment variable is required.');
   }
   if (!password) {
-    throw new Error('SUPER_ADMIN_PASSWORD environment variable is required (min 8 characters).');
+    throw new Error('SUPER_ADMIN_PASSWORD environment variable is required (min 12 characters).');
   }
 
   await runSchemaMigration();

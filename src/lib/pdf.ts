@@ -203,8 +203,15 @@ export function downloadQrPosterPng(qrCanvas: HTMLCanvasElement, shop: Shop, sho
 
 export async function downloadQrPosterPdf(qrCanvas: HTMLCanvasElement, shop: Shop, shopUrl: string, size: 'A4' | 'A5' = 'A4') {
   const posterCanvas = drawPosterToCanvas(qrCanvas, shop, shopUrl);
-  const pngDataUrl = posterCanvas.toDataURL('image/png', 1.0);
-  const pngBytes = await fetch(pngDataUrl).then((r) => r.arrayBuffer());
+  const pngBytes = await new Promise<ArrayBuffer>((resolve, reject) => {
+    posterCanvas.toBlob((blob) => {
+      if (!blob) {
+        reject(new Error('Failed to generate poster image.'));
+        return;
+      }
+      blob.arrayBuffer().then(resolve, reject);
+    }, 'image/png', 1.0);
+  });
 
   const pdfDoc = await PDFDocument.create();
   const pageDims: [number, number] = size === 'A5' ? [419.53, 595.28] : [595.28, 841.89];

@@ -6,6 +6,7 @@ import pg from 'pg';
 import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import { normalizeRates } from './pricing.mjs';
+import { BCRYPT_ROUNDS, isReservedSlug, isValidEmail, validatePassword } from './security.mjs';
 
 const { Pool } = pg;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -22,9 +23,11 @@ function buildPoolConfig() {
     /localhost|127\.0\.0\.1|host\.docker\.internal/i.test(databaseUrl) ||
     process.env.PGSSLMODE === 'disable';
 
+  const rejectUnauthorized = process.env.PGSSL_REJECT_UNAUTHORIZED !== 'false';
+
   return {
     connectionString: databaseUrl,
-    ssl: isLocal ? false : { rejectUnauthorized: false },
+    ssl: isLocal ? false : { rejectUnauthorized },
     max: Number(process.env.PG_POOL_MAX || 10),
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
@@ -85,10 +88,18 @@ export function slugify(text) {
 }
 
 export async function ensureUniqueSlug(desired, excludeShopId = null, client = null) {
-  const base = slugify(desired) || `shop-${Math.floor(1000 + Math.random() * 9000)}`;
+  let base = slugify(desired) || `shop-${Math.floor(1000 + Math.random() * 9000)}`;
+  if (isReservedSlug(base)) {
+    base = `${base}-shop`;
+  }
   let candidate = base;
   let counter = 1;
   while (true) {
+    if (isReservedSlug(candidate)) {
+      counter += 1;
+      candidate = `${base}-${counter}`;
+      continue;
+    }
     const res = excludeShopId
       ? await query('SELECT id FROM shops WHERE slug = $1 AND id != $2 LIMIT 1', [candidate, excludeShopId], client)
       : await query('SELECT id FROM shops WHERE slug = $1 LIMIT 1', [candidate], client);
@@ -251,9 +262,9 @@ export async function serializeOrdersBatch(orderRows, client = null) {
 export async function upsertSuperAdmin({ email, password, name }) {
   const cleanEmail = String(email || '').trim().toLowerCase();
   const cleanPassword = String(password || '');
-  const cleanName = String(name || 'Qrint Super Admin').trim();
+  const cleanName = String(name || 'Qrint Super Admin').trim().slice(0, 80);
 
-  if (!cleanEmail || !cleanEmail.includes('@')) {
+  if (!isValidEmail(cleanEmail)) {
     throw new Error('A valid SUPER_ADMIN_EMAIL is required.');
   }
 
@@ -261,12 +272,15 @@ export async function upsertSuperAdmin({ email, password, name }) {
   if (existing.rowCount > 0) {
     const id = existing.rows[0].id;
     if (cleanPassword) {
-      if (cleanPassword.length < 8) {
-        throw new Error('SUPER_ADMIN_PASSWORD must be at least 8 characters.');
+      const check = validatePassword(cleanPassword, { minLength: 12 });
+      if (!check.valid) {
+        throw new Error(`SUPER_ADMIN_PASSWORD: ${check.error}`);
       }
-      const hash = bcrypt.hashSync(cleanPassword, 10);
+      const hash = await bcrypt.hash(cleanPassword, BCRYPT_ROUNDS);
       await query(
-        `UPDATE users SET role = 'super_admin', password_hash = $1, owner_name = $2 WHERE id = $3`,
+        `UPDATE users
+         SET role = 'super_admin', password_hash = $1, owner_name = $2, token_version = token_version + 1
+         WHERE id = $3`,
         [hash, cleanName, id]
       );
     } else {
@@ -278,15 +292,16 @@ export async function upsertSuperAdmin({ email, password, name }) {
     return id;
   }
 
-  if (cleanPassword.length < 8) {
-    throw new Error('SUPER_ADMIN_PASSWORD (at least 8 characters) is required to create a new Super Admin.');
+  const check = validatePassword(cleanPassword, { minLength: 12 });
+  if (!check.valid) {
+    throw new Error(`SUPER_ADMIN_PASSWORD: ${check.error}`);
   }
 
   const adminId = uuidv4();
-  const hash = bcrypt.hashSync(cleanPassword, 10);
+  const hash = await bcrypt.hash(cleanPassword, BCRYPT_ROUNDS);
   await query(
-    `INSERT INTO users (id, email, password_hash, owner_name, role)
-     VALUES ($1, $2, $3, $4, 'super_admin')`,
+    `INSERT INTO users (id, email, password_hash, owner_name, role, token_version)
+     VALUES ($1, $2, $3, $4, 'super_admin', 1)`,
     [adminId, cleanEmail, hash, cleanName]
   );
   return adminId;

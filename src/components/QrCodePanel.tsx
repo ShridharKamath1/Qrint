@@ -70,7 +70,7 @@ export function QrCodePanel({ shop }: { shop: Shop }) {
             <a
               href={`/shop/${shop.slug}`}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="mt-2.5 inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-600 hover:text-indigo-700"
             >
               Open Customer View

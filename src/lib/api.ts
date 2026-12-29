@@ -33,14 +33,47 @@ export function setStoredToken(token: string | null) {
   }
 }
 
-export function buildAuthenticatedFileUrl(fileUrl: string, download = false): string {
+export async function fetchAuthenticatedFileBlob(
+  fileUrl: string,
+  download = false
+): Promise<{ blob: Blob; blobUrl: string; contentType: string }> {
   const token = getStoredToken();
-  const params = new URLSearchParams();
-  if (token) params.set('token', token);
-  if (download) params.set('download', '1');
-  const qs = params.toString();
+  const headers = new Headers();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+
   const resolved = resolveApiUrl(fileUrl);
-  return qs ? `${resolved}${resolved.includes('?') ? '&' : '?'}${qs}` : resolved;
+  const url = download ? `${resolved}${resolved.includes('?') ? '&' : '?'}download=1` : resolved;
+  const res = await fetch(url, { headers });
+
+  if (!res.ok) {
+    let message = `Failed to load file (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.error) message = data.error;
+    } catch {
+      // ignore parse errors
+    }
+    throw new Error(message);
+  }
+
+  const blob = await res.blob();
+  const blobUrl = URL.createObjectURL(blob);
+  return { blob, blobUrl, contentType: blob.type || 'application/octet-stream' };
+}
+
+export async function downloadAuthenticatedFile(fileUrl: string, fileName: string): Promise<void> {
+  const { blobUrl } = await fetchAuthenticatedFileBlob(fileUrl, true);
+  try {
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = fileName || 'document';
+    link.rel = 'noopener noreferrer';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 10_000);
+  }
 }
 
 export async function apiRequest<T = unknown>(

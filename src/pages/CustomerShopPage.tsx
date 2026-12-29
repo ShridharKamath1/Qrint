@@ -690,7 +690,7 @@ export function CustomerShopPage() {
                   </div>
                   <div className="text-sm font-bold text-slate-900">Tap to choose files or drag &amp; drop</div>
                   <div className="mt-1 text-xs text-slate-500">
-                    PDF page counts are detected automatically • Up to 15 files (25 MB each)
+                    PDF page counts are detected automatically • Up to 15 files (25 MB each, 50 MB total)
                   </div>
                 </>
               )}
@@ -823,6 +823,7 @@ export function CustomerShopPage() {
                 <input
                   required
                   type="text"
+                  maxLength={80}
                   value={customerName}
                   onChange={(e) => setCustomerName(e.target.value)}
                   placeholder="So the shop owner can call you"
@@ -847,6 +848,7 @@ export function CustomerShopPage() {
               <label className="block text-xs font-bold text-slate-700 mb-1">Special Instructions (optional)</label>
               <input
                 type="text"
+                maxLength={500}
                 value={customerNote}
                 onChange={(e) => setCustomerNote(e.target.value)}
                 placeholder='e.g. "Bind with spiral", "Print on thick paper"'

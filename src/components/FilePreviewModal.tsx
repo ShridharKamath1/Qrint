@@ -1,69 +1,80 @@
 import { useEffect, useState } from 'react';
-import { Download, FileText, Printer, ShieldAlert, X } from 'lucide-react';
+import { Download, FileText, Loader2, Printer, ShieldAlert, X } from 'lucide-react';
 import type { OrderItem } from '../types';
-import { buildAuthenticatedFileUrl } from '../lib/api';
+import { downloadAuthenticatedFile, fetchAuthenticatedFileBlob } from '../lib/api';
 import { formatFileSize } from '../lib/pricing';
 import { PrintSpecBadges } from './PrintSpecBadges';
 
-export function triggerDirectPrint(item: OrderItem) {
+const ALLOWED_PAPER_SIZES = new Set(['A4', 'A3', 'Legal']);
+
+export async function triggerDirectPrint(item: OrderItem): Promise<void> {
   if (!item.file_url || item.file_deleted) return;
-  const url = buildAuthenticatedFileUrl(item.file_url, false);
   const isImage = item.file_type.startsWith('image/');
   const isPdf = item.file_type === 'application/pdf' || item.file_name.toLowerCase().endsWith('.pdf');
 
+  if (!isImage && !isPdf) {
+    await downloadAuthenticatedFile(item.file_url, item.file_name);
+    return;
+  }
+
+  const { blobUrl } = await fetchAuthenticatedFileBlob(item.file_url, false);
+
   if (isImage) {
-    const win = window.open('', '_blank', 'width=900,height=700');
+    const win = window.open('', '_blank', 'noopener,noreferrer,width=900,height=700');
     if (!win) {
-      window.open(url, '_blank');
+      URL.revokeObjectURL(blobUrl);
+      await downloadAuthenticatedFile(item.file_url, item.file_name);
       return;
     }
-    const pageOrientation = item.orientation === 'landscape' ? 'landscape' : 'portrait';
-    win.document.write(`
-      <!doctype html>
-      <html>
-        <head>
-          <title>Print — ${item.file_name}</title>
-          <style>
-            @page { size: ${item.paper_size} ${pageOrientation}; margin: 8mm; }
-            body { margin: 0; display: flex; align-items: center; justify-content: center; min-height: 100vh; }
-            img { max-width: 100%; max-height: 100vh; object-fit: contain; }
-          </style>
-        </head>
-        <body>
-          <img src="${url}" onload="window.focus(); window.print();" />
-        </body>
-      </html>
-    `);
-    win.document.close();
+
+    // Build print document exclusively with safe DOM APIs (prevents XSS from untrusted filenames)
+    const doc = win.document;
+    doc.title = `Print — ${item.file_name}`;
+
+    const paperSize = ALLOWED_PAPER_SIZES.has(item.paper_size) ? item.paper_size : 'A4';
+    const orientation = item.orientation === 'landscape' ? 'landscape' : 'portrait';
+
+    const style = doc.createElement('style');
+    style.textContent = `
+      @page { size: ${paperSize} ${orientation}; margin: 8mm; }
+      body { margin: 0; display: flex; align-items: center; justify-content: center; min-height: 100vh; }
+      img { max-width: 100%; max-height: 100vh; object-fit: contain; }
+    `;
+    doc.head.appendChild(style);
+
+    const img = doc.createElement('img');
+    img.src = blobUrl;
+    img.alt = item.file_name;
+    img.addEventListener('load', () => {
+      win.focus();
+      win.print();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+    });
+    doc.body.appendChild(img);
     return;
   }
 
-  if (isPdf) {
-    const iframe = document.createElement('iframe');
-    iframe.style.position = 'fixed';
-    iframe.style.right = '0';
-    iframe.style.bottom = '0';
-    iframe.style.width = '0';
-    iframe.style.height = '0';
-    iframe.style.border = '0';
-    iframe.src = url;
-    document.body.appendChild(iframe);
-    iframe.onload = () => {
-      try {
-        iframe.contentWindow?.focus();
-        iframe.contentWindow?.print();
-      } catch {
-        window.open(url, '_blank');
-      }
-      setTimeout(() => {
-        iframe.remove();
-      }, 60_000);
-    };
-    return;
-  }
-
-  // Fallback for DOCX/DOC: download directly so shop owner can open in Word
-  window.open(buildAuthenticatedFileUrl(item.file_url, true), '_blank');
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  iframe.src = blobUrl;
+  document.body.appendChild(iframe);
+  iframe.onload = () => {
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } catch {
+      void downloadAuthenticatedFile(item.file_url!, item.file_name);
+    }
+    setTimeout(() => {
+      iframe.remove();
+      URL.revokeObjectURL(blobUrl);
+    }, 60_000);
+  };
 }
 
 export function FilePreviewModal({
@@ -77,7 +88,13 @@ export function FilePreviewModal({
   customerName: string;
   onClose: () => void;
 }) {
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
   const [blobError, setBlobError] = useState(false);
+
+  const isImage = item.file_type.startsWith('image/');
+  const isPdf = item.file_type === 'application/pdf' || item.file_name.toLowerCase().endsWith('.pdf');
+  const canPreview = Boolean(!item.file_deleted && item.file_url && (isPdf || isImage));
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -87,10 +104,43 @@ export function FilePreviewModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const inlineUrl = item.file_url ? buildAuthenticatedFileUrl(item.file_url, false) : '';
-  const downloadUrl = item.file_url ? buildAuthenticatedFileUrl(item.file_url, true) : '';
-  const isImage = item.file_type.startsWith('image/');
-  const isPdf = item.file_type === 'application/pdf' || item.file_name.toLowerCase().endsWith('.pdf');
+  useEffect(() => {
+    if (!canPreview || !item.file_url) {
+      setBlobUrl(null);
+      return;
+    }
+
+    let cancelled = false;
+    let activeUrl: string | null = null;
+    setLoading(true);
+    setBlobError(false);
+
+    fetchAuthenticatedFileBlob(item.file_url, false)
+      .then((res) => {
+        if (cancelled) {
+          URL.revokeObjectURL(res.blobUrl);
+          return;
+        }
+        activeUrl = res.blobUrl;
+        setBlobUrl(res.blobUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setBlobError(true);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      if (activeUrl) URL.revokeObjectURL(activeUrl);
+    };
+  }, [canPreview, item.file_url]);
+
+  const handleDownload = () => {
+    if (!item.file_url) return;
+    void downloadAuthenticatedFile(item.file_url, item.file_name).catch(() => setBlobError(true));
+  };
 
   return (
     <div
@@ -123,23 +173,25 @@ export function FilePreviewModal({
             {!item.file_deleted && item.file_url && (
               <>
                 <button
-                  onClick={() => triggerDirectPrint(item)}
+                  type="button"
+                  onClick={() => void triggerDirectPrint(item)}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700 transition"
                 >
                   <Printer className="h-3.5 w-3.5" />
                   Print
                 </button>
-                <a
-                  href={downloadUrl}
-                  download={item.file_name}
+                <button
+                  type="button"
+                  onClick={handleDownload}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition"
                 >
                   <Download className="h-3.5 w-3.5" />
                   Download
-                </a>
+                </button>
               </>
             )}
             <button
+              type="button"
               onClick={onClose}
               aria-label="Close preview"
               className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 transition"
@@ -159,16 +211,20 @@ export function FilePreviewModal({
                 This customer document was permanently removed from storage. Order billing metadata remains preserved.
               </p>
             </div>
-          ) : isPdf && !blobError ? (
+          ) : loading ? (
+            <div className="flex items-center gap-2 text-sm text-slate-500">
+              <Loader2 className="h-4 w-4 animate-spin" /> Loading secure preview...
+            </div>
+          ) : isPdf && blobUrl && !blobError ? (
             <iframe
               title={item.file_name}
-              src={inlineUrl}
+              src={blobUrl}
               onError={() => setBlobError(true)}
               className="h-[68vh] w-full rounded-lg bg-white border border-slate-200 shadow-xs"
             />
-          ) : isImage && !blobError ? (
+          ) : isImage && blobUrl && !blobError ? (
             <img
-              src={inlineUrl}
+              src={blobUrl}
               alt={item.file_name}
               onError={() => setBlobError(true)}
               className="max-h-[68vh] max-w-full rounded-lg object-contain bg-white shadow-sm border border-slate-200"
@@ -180,14 +236,14 @@ export function FilePreviewModal({
               <p className="mt-1 text-sm text-slate-500">
                 Direct preview isn&apos;t available for this file format. Download it to inspect and print with its exact specifications.
               </p>
-              <a
-                href={downloadUrl}
-                download={item.file_name}
+              <button
+                type="button"
+                onClick={handleDownload}
                 className="mt-4 inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 transition"
               >
                 <Download className="h-4 w-4" />
                 Download File
-              </a>
+              </button>
             </div>
           )}
         </div>

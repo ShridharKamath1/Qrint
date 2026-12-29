@@ -7,8 +7,12 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   owner_name TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'shop_owner' CHECK (role IN ('shop_owner', 'super_admin')),
+  token_version INTEGER NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Idempotent migration for existing deployments
+ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
 
 CREATE TABLE IF NOT EXISTS shops (
   id TEXT PRIMARY KEY,

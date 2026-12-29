@@ -25,7 +25,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { OrderItem, OrderStatus, PrintOrder, Shop, User } from '../types';
-import { apiRequest, buildAuthenticatedFileUrl } from '../lib/api';
+import { apiRequest, downloadAuthenticatedFile } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { getSocket } from '../lib/socket';
 import { playNewOrderChime } from '../lib/sound';
@@ -399,16 +399,34 @@ export function DashboardPage() {
                     >
                       <Eye className="h-3.5 w-3.5" />
                     </button>
-                    <a
-                      href={buildAuthenticatedFileUrl(item.file_url, true)}
-                      download={item.file_name}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!item.file_url) return;
+                        void downloadAuthenticatedFile(item.file_url, item.file_name).catch((err) => {
+                          pushToast({
+                            title: 'Download failed',
+                            subtitle: err instanceof Error ? err.message : 'Please try again',
+                            tone: 'rose',
+                          });
+                        });
+                      }}
                       title="Download file"
                       className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:border-indigo-300 hover:text-indigo-600 transition"
                     >
                       <Download className="h-3.5 w-3.5" />
-                    </a>
+                    </button>
                     <button
-                      onClick={() => triggerDirectPrint(item)}
+                      type="button"
+                      onClick={() => {
+                        void triggerDirectPrint(item).catch((err) => {
+                          pushToast({
+                            title: 'Print failed',
+                            subtitle: err instanceof Error ? err.message : 'Please try again',
+                            tone: 'rose',
+                          });
+                        });
+                      }}
                       title="Direct Browser Print"
                       className="inline-flex h-7 items-center gap-1 rounded-lg bg-slate-900 px-2 text-[10px] font-bold text-white hover:bg-indigo-600 transition"
                     >
@@ -554,7 +572,7 @@ export function DashboardPage() {
               <a
                 href={`/shop/${shop.slug}`}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 font-mono text-[11px] text-indigo-600 hover:underline truncate max-w-[220px]"
               >
                 /shop/{shop.slug}
@@ -770,7 +788,7 @@ export function DashboardPage() {
                   <a
                     href={`/shop/${shop.slug}`}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                   >
                     Open Customer View
@@ -876,7 +894,16 @@ export function DashboardPage() {
                                     </button>
                                     <span className="text-slate-300">|</span>
                                     <button
-                                      onClick={() => triggerDirectPrint(item)}
+                                      type="button"
+                                      onClick={() => {
+                                        void triggerDirectPrint(item).catch((err) => {
+                                          pushToast({
+                                            title: 'Print failed',
+                                            subtitle: err instanceof Error ? err.message : 'Please try again',
+                                            tone: 'rose',
+                                          });
+                                        });
+                                      }}
                                       className="text-slate-700 hover:text-indigo-600 font-semibold"
                                     >
                                       Print

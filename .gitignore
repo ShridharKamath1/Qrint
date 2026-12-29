@@ -8,3 +8,9 @@ server/uploads/*
 .env.*
 !.env.example
 *.log
+*.pem
+*.key
+*.sqlite
+*.sqlite-*
+.DS_Store
+Thumbs.db
